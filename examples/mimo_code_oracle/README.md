@@ -55,12 +55,16 @@ python examples/mimo_code_oracle/prepare_data.py \
   --data-path "$WORK_DIR/data/code.parquet" --image-map "$WORK_DIR/data/image-mapping.jsonl" \
   --instance-id format-code-task-001457 --output "$WORK_DIR/tasks.parquet"
 
-python examples/mimo_code_oracle/run_oracle.py \
-  --data-path "$WORK_DIR/tasks.parquet" --patch-manifest "$WORK_DIR/patches.json" \
-  --result-path "$WORK_DIR/results.json" --log-dir "$WORK_DIR/logs" --num-workers 1
+python examples/mimo_code_oracle/run_oracle.py --mode baseline \
+  --data-path "$WORK_DIR/tasks.parquet" --result-path "$WORK_DIR/baseline.json" \
+  --log-dir "$WORK_DIR/logs" --num-workers 1 --concurrency 1
+
+python examples/mimo_code_oracle/run_oracle.py --mode oracle --patch-manifest "$WORK_DIR/patches.json" \
+  --data-path "$WORK_DIR/tasks.parquet" --result-path "$WORK_DIR/oracle.json" \
+  --log-dir "$WORK_DIR/logs" --num-workers 1 --concurrency 1
 ```
 
-The manifest maps instance IDs to patch files relative to the manifest. By default every selected task must have a nonempty patch. Pass `--skip-missing-patches` to record tasks absent from the manifest as `skipped` instead; missing files and empty patches still fail. Duplicate instance IDs are rejected. Environment and verifier errors are reported separately from test failures. Each run writes uniquely named per-mode verifier logs and a JSON result; retain the dataset revision, image digest, patch source and dependency versions for reproducibility.
+The manifest maps instance IDs to patch files relative to the manifest. Every selected oracle task must have a nonempty patch; baseline mode does not require a manifest. The runner reuses `examples/inference/parallel_run_oracle.py` for Ray scheduling, logging and results. Check `status` as well as `reward`: a baseline reward of 0 is expected, while an `error` means the test did not complete. Each result's `log_id` identifies its verifier log under `--log-dir`. Retain the dataset revision, image digest, patch source and dependency versions for reproducibility.
 
 ## Recorded result
 

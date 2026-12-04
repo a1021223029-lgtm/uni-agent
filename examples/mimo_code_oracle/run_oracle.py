@@ -1,113 +1,56 @@
-"""Run MiMo baseline and oracle verification without an LLM."""
+"""Run the standard oracle runner with MiMo patches and task registration."""
 
 import argparse
-import copy
 import json
+import sys
 from pathlib import Path
-from uuid import uuid4
 
-import ray
-from datasets import load_dataset
+# Allow running this example directly, without installing the examples directory.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from examples.inference import parallel_run_oracle as runner  # noqa: E402
 
 
-class OracleEvalActor:
-    def __init__(self, log_dir):
-        self.log_dir = Path(log_dir)
+class MiMoOracleEvalActor(runner.OracleEvalActor):
+    async def run_single(self, task_config):
+        import mimo_task  # noqa: F401 - register the task in every Ray worker
 
-    async def run_single(self, task_config, mode, patch):
-        import mimo_task  # noqa: F401 - register the task in each Ray worker
-
-        from uni_agent.tasks import get_task
-
-        instance_id = task_config["metadata"]["instance_id"]
-        config = copy.deepcopy(task_config)
-        config["run_oracle_solution"] = mode == "oracle"
-        config["oracle_patch"] = patch
-        try:
-            result = await get_task(config).run()
-            info = dict(result.extra_info)
-            output = info.pop("test_output", "")
-            info.pop("model_patch", None)
-            self.log_dir.mkdir(parents=True, exist_ok=True)
-            log_path = self.log_dir / f"{instance_id}-{mode}-{uuid4().hex}.log"
-            log_path.write_text(output, encoding="utf-8")
-            return {
-                "instance_id": instance_id,
-                "mode": mode,
-                "status": "completed",
-                "reward": result.reward,
-                "verifier_returncode": info.get("verifier_returncode"),
-                "base_ref": info.get("base_ref"),
-                "test_duration": info.get("test_duration"),
-                "log_path": str(log_path),
-            }
-        except Exception as exc:
-            return {
-                "instance_id": instance_id,
-                "mode": mode,
-                "status": "error",
-                "error": f"{type(exc).__name__}: {exc}",
-            }
+        result = await super().run_single(task_config)
+        result["mode"] = "oracle" if task_config["run_oracle_solution"] else "baseline"
+        if result["status"] == "completed":
+            result["reward"] = float(result["solved"])
+        return result
 
 
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--data-path", required=True)
-    parser.add_argument(
-        "--patch-manifest", required=True, help="JSON mapping instance IDs to patch paths, relative to the manifest"
-    )
-    parser.add_argument("--result-path", required=True)
-    parser.add_argument("--log-dir", required=True)
-    parser.add_argument("--num-workers", type=int, default=1)
-    parser.add_argument("--limit", type=int)
-    parser.add_argument("--skip-missing-patches", action="store_true", help="Record tasks without a patch as skipped")
-    args = parser.parse_args()
-    if args.num_workers < 1 or (args.limit is not None and args.limit < 1):
-        parser.error("--num-workers and --limit must be positive")
-    manifest_path = Path(args.patch_manifest).resolve()
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    dataset = load_dataset("parquet", data_files=args.data_path, split="train")
-    if args.limit is not None:
-        dataset = dataset.select(range(min(args.limit, len(dataset))))
-    jobs, skipped, seen = [], [], set()
-    for row in dataset:
-        task = row["extra_info"]["tools_kwargs"]["task"]
-        instance_id = task["metadata"]["instance_id"]
-        if instance_id in seen:
-            raise ValueError(f"duplicate instance_id: {instance_id}")
-        seen.add(instance_id)
-        patch_name = manifest.get(instance_id)
-        if not isinstance(patch_name, str) or not patch_name:
-            if args.skip_missing_patches:
-                skipped.append({"instance_id": instance_id, "status": "skipped", "reason": "no patch in manifest"})
-                continue
-            raise ValueError(f"{instance_id}: no patch path in manifest")
-        patch = (manifest_path.parent / patch_name).read_text(encoding="utf-8")
-        if not patch.strip():
-            raise ValueError(f"{instance_id}: empty patch")
-        jobs.extend((task, mode, patch if mode == "oracle" else "") for mode in ("baseline", "oracle"))
-    if not jobs and not skipped:
-        raise ValueError("No tasks selected")
-    results = []
-    if jobs:
-        ray.init()
-        try:
-            workers = [
-                ray.remote(max_concurrency=1)(OracleEvalActor).remote(args.log_dir)
-                for _ in range(min(args.num_workers, len(jobs)))
-            ]
-            futures = [workers[i % len(workers)].run_single.remote(*job) for i, job in enumerate(jobs)]
-            results = ray.get(futures)
-        finally:
-            ray.shutdown()
-    results.extend(skipped)
-    result_path = Path(args.result_path)
-    result_path.parent.mkdir(parents=True, exist_ok=True)
-    result_path.write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
-    for result in results:
-        print(json.dumps(result, ensure_ascii=False))
-    if any(result["status"] == "error" for result in results):
-        raise SystemExit(1)
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--mode", choices=("baseline", "oracle"), default="oracle")
+    parser.add_argument("--patch-manifest", help="JSON mapping instance IDs to patch paths")
+    args, remaining = parser.parse_known_args()
+    if args.mode == "oracle" and not args.patch_manifest:
+        parser.error("--patch-manifest is required in oracle mode")
+    manifest_path = Path(args.patch_manifest).resolve() if args.patch_manifest else None
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path else {}
+    prepare_task = runner._prepare_task
+
+    def prepare_mimo_task(sample, resolver):
+        config = prepare_task(sample, resolver)
+        config["run_oracle_solution"] = args.mode == "oracle"
+        if args.mode == "oracle":
+            instance_id = config["metadata"]["instance_id"]
+            patch_name = manifest.get(instance_id)
+            if not isinstance(patch_name, str) or not patch_name:
+                raise RuntimeError(f"{instance_id}: no patch path in manifest")
+            patch = (manifest_path.parent / patch_name).read_text(encoding="utf-8")
+            if not patch.strip():
+                raise RuntimeError(f"{instance_id}: empty patch")
+            config["oracle_patch"] = patch
+        return config
+
+    # Reuse the upstream CLI and Ray loop with MiMo-specific preparation and registration.
+    runner._prepare_task = prepare_mimo_task
+    runner.OracleEvalActor = MiMoOracleEvalActor
+    sys.argv = [sys.argv[0], *remaining]
+    runner.main()
 
 
 if __name__ == "__main__":

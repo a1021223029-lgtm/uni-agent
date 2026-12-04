@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -72,6 +73,14 @@ class MiMoOracleTask(Task):
         reward, output, info = env.calculate_reward()
         if info.get("error_category") or info.get("transport_error") or "verifier_returncode" not in info:
             raise RuntimeError(f"MiMo verifier error: {info}\n{output[-2000:]}")
+        logging.getLogger(__name__).info(
+            "base_ref=%s verifier_returncode=%s\nMiMo verifier output:\n%s",
+            base_ref,
+            info["verifier_returncode"],
+            output,
+        )
         return TaskResult(
-            reward=reward, finished=True, extra_info={**info, "base_ref": base_ref, "test_output": output}
+            reward=reward,
+            finished=True,
+            extra_info={**info, "base_ref": base_ref, "eval_execution_time": info.get("test_duration")},
         )
