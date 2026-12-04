@@ -4,6 +4,7 @@ import argparse
 import copy
 import json
 from pathlib import Path
+from uuid import uuid4
 
 import ray
 from datasets import load_dataset
@@ -28,7 +29,7 @@ class OracleEvalActor:
             output = info.pop("test_output", "")
             info.pop("model_patch", None)
             self.log_dir.mkdir(parents=True, exist_ok=True)
-            log_path = self.log_dir / f"{instance_id}-{mode}.log"
+            log_path = self.log_dir / f"{instance_id}-{mode}-{uuid4().hex}.log"
             log_path.write_text(output, encoding="utf-8")
             return {
                 "instance_id": instance_id,
@@ -59,6 +60,7 @@ def main():
     parser.add_argument("--log-dir", required=True)
     parser.add_argument("--num-workers", type=int, default=1)
     parser.add_argument("--limit", type=int)
+    parser.add_argument("--skip-missing-patches", action="store_true", help="Record tasks without a patch as skipped")
     args = parser.parse_args()
     if args.num_workers < 1 or (args.limit is not None and args.limit < 1):
         parser.error("--num-workers and --limit must be positive")
@@ -67,29 +69,38 @@ def main():
     dataset = load_dataset("parquet", data_files=args.data_path, split="train")
     if args.limit is not None:
         dataset = dataset.select(range(min(args.limit, len(dataset))))
-    jobs = []
+    jobs, skipped, seen = [], [], set()
     for row in dataset:
         task = row["extra_info"]["tools_kwargs"]["task"]
         instance_id = task["metadata"]["instance_id"]
+        if instance_id in seen:
+            raise ValueError(f"duplicate instance_id: {instance_id}")
+        seen.add(instance_id)
         patch_name = manifest.get(instance_id)
         if not isinstance(patch_name, str) or not patch_name:
+            if args.skip_missing_patches:
+                skipped.append({"instance_id": instance_id, "status": "skipped", "reason": "no patch in manifest"})
+                continue
             raise ValueError(f"{instance_id}: no patch path in manifest")
         patch = (manifest_path.parent / patch_name).read_text(encoding="utf-8")
         if not patch.strip():
             raise ValueError(f"{instance_id}: empty patch")
         jobs.extend((task, mode, patch if mode == "oracle" else "") for mode in ("baseline", "oracle"))
-    if not jobs:
+    if not jobs and not skipped:
         raise ValueError("No tasks selected")
-    ray.init()
-    try:
-        workers = [
-            ray.remote(max_concurrency=1)(OracleEvalActor).remote(args.log_dir)
-            for _ in range(min(args.num_workers, len(jobs)))
-        ]
-        futures = [workers[i % len(workers)].run_single.remote(*job) for i, job in enumerate(jobs)]
-        results = ray.get(futures)
-    finally:
-        ray.shutdown()
+    results = []
+    if jobs:
+        ray.init()
+        try:
+            workers = [
+                ray.remote(max_concurrency=1)(OracleEvalActor).remote(args.log_dir)
+                for _ in range(min(args.num_workers, len(jobs)))
+            ]
+            futures = [workers[i % len(workers)].run_single.remote(*job) for i, job in enumerate(jobs)]
+            results = ray.get(futures)
+        finally:
+            ray.shutdown()
+    results.extend(skipped)
     result_path = Path(args.result_path)
     result_path.parent.mkdir(parents=True, exist_ok=True)
     result_path.write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")

@@ -60,7 +60,7 @@ python examples/mimo_code_oracle/run_oracle.py \
   --result-path "$WORK_DIR/results.json" --log-dir "$WORK_DIR/logs" --num-workers 1
 ```
 
-The manifest maps instance IDs to patch files relative to the manifest. Every selected task must have a nonempty patch; missing patches and environment or verifier errors are reported separately from test failures. Add more verified patches to the manifest before selecting more tasks. Each run writes per-mode verifier logs and a JSON result; retain the dataset revision, image digest, patch source and dependency versions for reproducibility.
+The manifest maps instance IDs to patch files relative to the manifest. By default every selected task must have a nonempty patch. Pass `--skip-missing-patches` to record tasks absent from the manifest as `skipped` instead; missing files and empty patches still fail. Duplicate instance IDs are rejected. Environment and verifier errors are reported separately from test failures. Each run writes uniquely named per-mode verifier logs and a JSON result; retain the dataset revision, image digest, patch source and dependency versions for reproducibility.
 
 ## Recorded result
 
