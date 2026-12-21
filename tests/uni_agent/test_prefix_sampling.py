@@ -72,6 +72,7 @@ class Harness:
         self.executions = 0
         self.anthropic = False
         self.drift = False
+        self.compact = False
         self.parent_k = 1
         self.child_k = 4
 
@@ -116,6 +117,9 @@ class Harness:
             msg = openai_build_response(action, model="test")["choices"][0]["message"]
             feedback = {"role": "tool", "tool_call_id": "a", "content": obs}
         await s.run_generation(request(raw_prompt + [msg, feedback]), self)
+        if self.compact:
+            for i in range(2 if replay else 1):
+                await s.run_generation(request([{"role": "user", "content": f"summary {i}"}]), self)
         parent_k = 0 if raw_prompt[0]["content"] == "unsolved" else self.parent_k
         return fw.TaskResult(reward=int(index - 8 < self.child_k if replay else index < parent_k), finished=True)
 
@@ -259,17 +263,28 @@ class TestPrefixSampling(unittest.IsolatedAsyncioTestCase):
         self.h.anthropic = True
         await self.check_prefix()
 
-    async def test_drift_drops_child_preserves_parent(self):
+    async def test_observation_drift_at_boundary_uses_live_prompt(self):
         self.h.drift = True
-        with self.assertLogs("uni_agent.prefix_framework", level="INFO") as logs:
-            self.agent._dispatch_size = 1
-            rows = await self.batch("retry")
+        rows = await self.batch("drift")
         self.assertEqual(len(rows), 8)
-        self.assertIn("invalid replacement", str(logs.output))
         self.assertEqual(self.h.executions, 11)
-        self.assertEqual(self.stats["num_replaced_sessions"], 2)
-        self.assertEqual(self.tags[0]["prefix_pair"], [1 / 8, 3 / 8])
-        self.assertEqual(rows[1].response_ids, [11, 102, 22])
+        self.assertEqual(self.stats["num_replaced_sessions"], 3)
+        self.assertEqual(self.tags[0]["prefix_pair"], [1 / 8, 4 / 8])
+        self.assertEqual(rows[1].response_ids, [22])
+
+    async def test_early_handoff_never_returns_to_cached_actions(self):
+        s = PrefixSession(SessionHandle("s"), FakeCodec(), metadata={"prefix_sampling": {"plan": None}})
+        req = {"messages": self.fields["raw_prompt"], "tools": None, "sampling_params": {"logprobs": True}}
+        original = {**req, "messages": req["messages"] + [{"role": "tool", "content": "old"}]}
+        changed = {**req, "messages": req["messages"] + [{"role": "tool", "content": "new"}]}
+        action = NS()
+        s.plan = Plan(1, ((s._key(req), action), (s._key(original), action), (s._key(req), action)), s._key(req))
+        self.assertIs(await s.run_generation(req, self.h), action)
+        self.assertIsNot(await s.run_generation(changed, self.h), action)
+        self.assertIsNot(await s.run_generation(req, self.h), action)
+        self.assertEqual(s.replayed_turns, 1)
+        self.assertEqual(self.h.generations, 2)
+        self.assertEqual(len(await s.finalize()), 2)
 
     async def test_no_validation_replay(self):
         await self.batch("train")
@@ -340,6 +355,8 @@ class TestPrefixSampling(unittest.IsolatedAsyncioTestCase):
         """Three prompt groups trigger two partial replays. A flat group writes no rows."""
         self.agent._trainer_mode = mode
         self.agent._dispatch_size = 2
+        self.h.compact = True
+        self.h.drift = True
         from verl.trainer.ppo.v1 import replay_buffer as rb
 
         tags = {uid: {"status": "pending", "global_steps": 1, "is_prompt": True} for uid in ("A", "B", "C")}
@@ -379,7 +396,12 @@ class TestPrefixSampling(unittest.IsolatedAsyncioTestCase):
             stats = await self.agent._run_batch_rollouts(prompts, global_steps=1, partition_id="train", num_sessions=8)
         self.assertEqual(stats["num_rerollout_groups"], 2)
         self.assertEqual(self.h.executions, 30)
-        self.assertEqual(len(rows), 16)
+        # Five retained sessions with two segments, three replacements with three.
+        self.assertEqual(stats["num_success_outputs"], 38)
+        self.assertEqual(len(rows), 38)
+        for uid in ("A", "C"):
+            for slot in range(8):
+                self.assertEqual(f"{uid}_{slot}_2" in rows, slot in (1, 2, 3))
         with patch.object(rb, "tq", queue), patch.object(rb, "KVBatchMeta", NS):
             buffer = BudgetSyncBuffer if mode == "sync" else BudgetAsyncBuffer
             sampler = buffer(
@@ -397,8 +419,8 @@ class TestPrefixSampling(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(metrics["prefix/rerollout_pass_rate"], 4 / 8)
         self.assertEqual(metrics["prefix/distance_to_50_before"], 3 / 8)
         self.assertEqual(metrics["prefix/distance_to_50_after"], 0)
-        self.assertEqual(len(batch.keys), 16)
-        self.assertCountEqual([rows[key]["uid"] for key in batch.keys], ["A"] * 8 + ["C"] * 8)
+        self.assertEqual(len(batch.keys), 38)
+        self.assertCountEqual([rows[key]["uid"] for key in batch.keys], ["A"] * 19 + ["C"] * 19)
         self.assertNotIn("B", tags)
 
     def test_metrics_across_async_updates_include_filtered_children(self):
@@ -562,7 +584,11 @@ class TestPrefixSampling(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(s._rollback_count, 1)
             self.assertEqual(sum(traj.response_mask), 2)
             self.assertEqual(len(traj.response_mask), len(traj.response_ids))
-            self.assertNotIn("_ps_trace", traj.extra_fields)
+            if replay:
+                self.assertNotIn("_ps_trace", traj.extra_fields)
+            else:
+                # The discarded second action is a boundary, never a replayed turn.
+                self.assertEqual(len(traj.extra_fields["_ps_trace"]), 2)
 
     def test_only_parent_mtime_in_tool_listing_is_ignored(self):
         s = PrefixSession(SessionHandle("s"), FakeCodec(), metadata={"prefix_sampling": {"plan": None}})

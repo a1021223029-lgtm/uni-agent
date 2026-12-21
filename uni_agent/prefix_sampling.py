@@ -1,4 +1,4 @@
-"""Within-group prefix sampling for single-chain rollouts."""
+"""Within-group prefix sampling and replacement by session."""
 
 from __future__ import annotations
 
@@ -7,14 +7,15 @@ from dataclasses import dataclass
 from typing import Any
 
 logger = logging.getLogger(__name__)
+RequestKey = tuple[str, str]
 
 
 @dataclass(frozen=True)
 class Plan:
     bucket: int
     # Request fingerprint and normalized GenerationOutcome. Never store historical rewards or logprobs.
-    turns: tuple[tuple[str, Any], ...]
-    boundary: str
+    turns: tuple[tuple[RequestKey, Any], ...]
+    boundary: RequestKey
 
 
 @dataclass
@@ -50,19 +51,22 @@ class PrefixSampler:
         k = plan.bucket
         count = (abs(self.n - 2 * k) + 1) // 2
         majority = int(2 * k > self.n)
-        return [i for i, ((traj,), _, _) in enumerate(outcomes) if traj.reward_score == majority][:count]
+        return [i for i, (rows, _, _) in enumerate(outcomes) if rows[-1].reward_score == majority][:count]
 
     @staticmethod
     def pass_count(outcomes, n=8) -> int | None:
-        if len(outcomes) != n or any(isinstance(o, BaseException) or len(o[0]) != 1 for o in outcomes):
+        if len(outcomes) != n or any(isinstance(o, BaseException) or not o[0] for o in outcomes):
             return
-        group = [o[0][0] for o in outcomes]
+        # Match V1 GRPO: the final segment determines the session's reward.
+        group = [o[0][-1] for o in outcomes]
+        if any(t.reward_score not in (0, 1) for t in group):
+            return
         if any(
-            t.reward_score not in (0, 1)
-            or t.finished is False
+            t.finished is False
             or t.extra_fields.get("runner_reward_info", {}).get("reward_context", {}).get("gradable") is False
             or not any(t.response_mask)
-            for t in group
+            for rows, _, _ in outcomes
+            for t in rows
         ):
             return
         return int(sum(t.reward_score for t in group))
@@ -72,8 +76,8 @@ class PrefixSampler:
         controller = self.controllers[plan.bucket]
         controller.observe(successes / count, 2 * plan.bucket < self.n)
         logger.info(
-            "prefix_sampling replay bucket=%d turns=%d successes=%d replacements=%d "
-            "ratio=%.2f cached_tokens_per_session=%d",
+            "prefix_sampling replay bucket=%d planned_turns=%d successes=%d replacements=%d "
+            "ratio=%.2f planned_cached_tokens_per_session=%d",
             plan.bucket,
             len(plan.turns),
             successes,
@@ -85,8 +89,8 @@ class PrefixSampler:
     def select(self, outcomes, k: int | None) -> Plan | None:
         if k not in self.controllers:
             return None
-        for (traj,), _, trace in outcomes:
-            if traj.reward_score != int(2 * k < self.n) or not trace or len(trace) < 2:
+        for rows, _, trace in outcomes:
+            if rows[-1].reward_score != int(2 * k < self.n) or not trace or len(trace) < 2:
                 continue
             count = max(1, min(int(len(trace) * self.controllers[k].ratio), len(trace) - 1))
             return Plan(k, tuple(trace[:count]), trace[count][0])

@@ -1,4 +1,4 @@
-"""Opt-in Uni-Agent framework for within-group, single-chain replay."""
+"""Opt-in Uni-Agent framework for within-group session replacement."""
 
 from __future__ import annotations
 
@@ -40,7 +40,9 @@ class _Gateway:
         capture = _capture.get()
         if capture is not None:
             for trajectory in trajectories:
-                capture.trace = trajectory.extra_fields.pop("_ps_trace", None)
+                trace = trajectory.extra_fields.pop("_ps_trace", None)
+                if trace is not None:
+                    capture.trace = trace
         return trajectories
 
     async def abort_session(self, session_id):
@@ -113,7 +115,8 @@ class PrefixFramework(fw.GatewayAgentFramework):
                 )
             )
 
-        valid = sum(ok for ok, _, _, _ in results)
+        valid = sum(rows > 0 for rows, _, _, _ in results)
+        training_rows = sum(rows for rows, _, _, _ in results)
         errors = sum(failed for _, failed, _, _ in results)
         replays = sum(n > 0 for _, _, n, _ in results)
         attempts = sum(n for _, _, n, _ in results)
@@ -127,7 +130,7 @@ class PrefixFramework(fw.GatewayAgentFramework):
             replays,
             requested,
             len(samples) - valid,
-            valid * self._n,
+            training_rows,
             attempts,
             replaced,
         )
@@ -140,7 +143,7 @@ class PrefixFramework(fw.GatewayAgentFramework):
             "num_filtered_groups": len(samples) - valid,
             "num_success_sessions": requested - errors,
             "num_failed_sessions": errors,
-            "num_success_outputs": valid * self._n,
+            "num_success_outputs": training_rows,
         }
 
     async def _episode(self, fields, plan, index, session, step, params):
@@ -238,4 +241,5 @@ class PrefixFramework(fw.GatewayAgentFramework):
 
         if replaced:
             sampler.observe_replacements(plan, successes, replaced)
-        return accepted, len(errors), attempts, replaced
+        rows = sum(len(o[0]) for o in outcomes) if accepted else 0
+        return rows, len(errors), attempts, replaced
