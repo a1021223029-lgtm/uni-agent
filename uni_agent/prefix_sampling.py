@@ -1,9 +1,8 @@
-"""Budgeted prefix sampling for single-chain rollouts."""
+"""Within-group prefix sampling for single-chain rollouts."""
 
 from __future__ import annotations
 
 import logging
-from collections import deque
 from dataclasses import dataclass
 from typing import Any
 
@@ -35,7 +34,7 @@ class Controller:
 
 
 class PrefixSampler:
-    """Spend one reserved prompt slot per group, with FIFO priority for replay."""
+    """Choose one minority prefix and replace majority slots in the same group."""
 
     def __init__(self, n: int = 8):
         if n < 3:
@@ -44,29 +43,14 @@ class PrefixSampler:
         # Preserve the original 1, 2, 6, 7 buckets at n=8.
         width = max(1, n // 4)
         self.controllers = {k: Controller() for k in range(1, n) if min(k, n - k) <= width}
-        self.replays: deque[tuple[dict, Plan]] = deque()
-        self.deferred: deque[dict] = deque()
 
-    def assemble(self, incoming: list[dict]):
-        # Dataloader batches are already materialized by verl. Preserve displaced
-        # tasks in order, but always bind to the current step's reserved TQ UID.
-        self.deferred.extend(incoming)
-        jobs = []
-        for slot in incoming:
-            if self.replays:
-                source, plan = self.replays.popleft()
-                logger.info(
-                    "prefix_sampling start parent=%s child=%s bucket=%d", source["uid"], slot["uid"], plan.bucket
-                )
-            else:
-                source, plan = self.deferred.popleft(), None
-            fields = dict(source, uid=slot["uid"])
-            for key in ("global_steps", "validate"):
-                fields.pop(key, None)
-                if key in slot:
-                    fields[key] = slot[key]
-            jobs.append((fields, plan))
-        return jobs
+    def replacement_slots(self, outcomes, plan: Plan) -> list[int]:
+        # Select targets before generating any replacements. At n=8, move at
+        # most 3/2/2/3 slots toward a tie for k=1/2/6/7 respectively.
+        k = plan.bucket
+        count = (abs(self.n - 2 * k) + 1) // 2
+        majority = int(2 * k > self.n)
+        return [i for i, ((traj,), _, _) in enumerate(outcomes) if traj.reward_score == majority][:count]
 
     @staticmethod
     def pass_count(outcomes, n=8) -> int | None:
@@ -83,15 +67,17 @@ class PrefixSampler:
             return
         return int(sum(t.reward_score for t in group))
 
-    def observe_child(self, plan: Plan, k: int):
-        # Include valid all-fail/all-pass children in the EMA before filtering for training.
+    def observe_replacements(self, plan: Plan, successes: int, count: int):
+        # Tune the prefix length using only newly sampled continuations.
         controller = self.controllers[plan.bucket]
-        controller.observe(k / self.n, 2 * plan.bucket < self.n)
+        controller.observe(successes / count, 2 * plan.bucket < self.n)
         logger.info(
-            "prefix_sampling replay bucket=%d turns=%d k=%d ratio=%.2f cached_tokens_per_session=%d",
+            "prefix_sampling replay bucket=%d turns=%d successes=%d replacements=%d "
+            "ratio=%.2f cached_tokens_per_session=%d",
             plan.bucket,
             len(plan.turns),
-            k,
+            successes,
+            count,
             controller.ratio,
             sum(action.completion_tokens for _, action in plan.turns),
         )
@@ -100,10 +86,8 @@ class PrefixSampler:
         if k not in self.controllers:
             return None
         for (traj,), _, trace in outcomes:
-            if traj.reward_score != int(2 * k < self.n) or not trace:
+            if traj.reward_score != int(2 * k < self.n) or not trace or len(trace) < 2:
                 continue
-            count = min(int(len(trace) * self.controllers[k].ratio), len(trace) - 1)
-            if count < 1:
-                continue
+            count = max(1, min(int(len(trace) * self.controllers[k].ratio), len(trace) - 1))
             return Plan(k, tuple(trace[:count]), trace[count][0])
         return None

@@ -1,4 +1,4 @@
-"""Opt-in Uni-Agent framework for fixed-budget, single-chain replay."""
+"""Opt-in Uni-Agent framework for within-group, single-chain replay."""
 
 from __future__ import annotations
 
@@ -101,42 +101,44 @@ class PrefixFramework(fw.GatewayAgentFramework):
                 await fw.tq.async_kv_put(key=str(row["uid"]), partition_id="train", tag={"status": "failure"})
             raise ValueError("Expected a training step and rollout.n sessions per distinct UID")
 
-        sampler = self._prefix_sampler
         width = self._dispatch_size or len(samples)
-        replays = 0
         results = []
         for start in range(0, len(samples), width):
-            incoming = samples[start : start + width]
-            # All deque operations happen before the first await. A concurrent
-            # dispatch can only take prefixes from already graded groups.
-            jobs = sampler.assemble(incoming) if sampler else [(row, None) for row in incoming]
-            replays += sum(plan is not None for _, plan in jobs)
             results.extend(
                 await asyncio.gather(
-                    *(self._run_group(fields, plan, start + i, global_steps) for i, (fields, plan) in enumerate(jobs))
+                    *(
+                        self._run_group(row, start + i, global_steps)
+                        for i, row in enumerate(samples[start : start + width])
+                    )
                 )
             )
 
-        valid = sum(accepted for accepted, _ in results)
-        errors = sum(failed for _, failed in results)
+        valid = sum(ok for ok, _, _, _ in results)
+        errors = sum(failed for _, failed, _, _ in results)
+        replays = sum(n > 0 for _, _, n, _ in results)
+        attempts = sum(n for _, _, n, _ in results)
+        replaced = sum(n for _, _, _, n in results)
+        requested = len(samples) * self._n + attempts
         logger.info(
             "prefix_sampling submission_step=%s fresh_groups=%d rerollout_groups=%d requested_sessions=%d "
-            "filtered_groups=%d training_rows=%d pending_replays=%d deferred_tasks=%d",
+            "filtered_groups=%d training_rows=%d rerollout_sessions=%d replaced_sessions=%d",
             global_steps,
-            len(samples) - replays,
+            len(samples),
             replays,
-            len(samples) * self._n,
+            requested,
             len(samples) - valid,
             valid * self._n,
-            len(sampler.replays) if sampler else 0,
-            len(sampler.deferred) if sampler else 0,
+            attempts,
+            replaced,
         )
         return {
-            "num_fresh_groups": len(samples) - replays,
+            "num_fresh_groups": len(samples),
             "num_rerollout_groups": replays,
-            "requested_sessions": len(samples) * self._n,
+            "num_rerollout_sessions": attempts,
+            "num_replaced_sessions": replaced,
+            "requested_sessions": requested,
             "num_filtered_groups": len(samples) - valid,
-            "num_success_sessions": len(samples) * self._n - errors,
+            "num_success_sessions": requested - errors,
             "num_failed_sessions": errors,
             "num_success_outputs": valid * self._n,
         }
@@ -156,22 +158,59 @@ class PrefixFramework(fw.GatewayAgentFramework):
         finally:
             _capture.reset(token)
 
-    async def _run_group(self, fields, plan, index, step):
+    async def _run_group(self, fields, index, step):
         uid = str(fields["uid"])
         try:
             await fw.tq.async_kv_put(key=uid, partition_id="train", tag={"status": "running"})
             params = self._build_session_sampling_params(partition_id="train", sample_fields=fields)
-            outcomes = await asyncio.gather(
-                *(self._episode(fields, plan, index, j, step, params) for j in range(self._n)), return_exceptions=True
-            )
-            for result in outcomes:
-                if isinstance(result, BaseException) and not isinstance(result, Exception):
-                    raise result
+
+            async def sample(plan, indices):
+                results = await asyncio.gather(
+                    *(self._episode(fields, plan, index, j, step, params) for j in indices), return_exceptions=True
+                )
+                for result in results:
+                    if isinstance(result, BaseException) and not isinstance(result, Exception):
+                        raise result
+                return results
+
+            outcomes = await sample(None, range(self._n))
             k = PrefixSampler.pass_count(outcomes, self._n)
             sampler = self._prefix_sampler
-
+            plan = sampler.select(outcomes, k) if sampler else None
             accepted = k not in (None, 0, self._n)
             errors = [result for result in outcomes if isinstance(result, Exception)]
+            tag = {"status": "finished"}
+            attempts = replaced = successes = 0
+            if plan is not None:
+                slots = sampler.replacement_slots(outcomes, plan)
+                attempts = len(slots)
+                # Use distinct episode indices for logs. Only the original n slots
+                # are published, after every sibling finishes (including async).
+                children = await sample(plan, range(self._n, self._n + attempts))
+                for slot, child in zip(slots, children, strict=True):
+                    score = PrefixSampler.pass_count([child], 1)
+                    if score is None:
+                        if isinstance(child, Exception):
+                            errors.append(child)
+                        logger.warning(
+                            "prefix_sampling invalid replacement uid=%s slot=%d; keeping original", uid, slot
+                        )
+                        continue
+                    outcomes[slot] = child
+                    successes += score
+                    replaced += 1
+                final_k = PrefixSampler.pass_count(outcomes, self._n)
+                logger.info(
+                    "prefix_sampling uid=%s before=%d after=%d attempts=%d replaced=%d",
+                    uid,
+                    k,
+                    final_k,
+                    attempts,
+                    replaced,
+                )
+                if replaced:
+                    tag["prefix_pair"] = [k / self._n, final_k / self._n]
+
             if accepted:
                 for j, (trajectories, output, _) in enumerate(outcomes):
                     await self._write_session_trajectories_to_tq(
@@ -190,12 +229,6 @@ class PrefixFramework(fw.GatewayAgentFramework):
                     k,
                     [fw._short_failure_reason(e) for e in errors[:1]],
                 )
-            selected = sampler.select(outcomes, k) if sampler and plan is None else None
-            # Filtered groups close a reserved slot without publishing training rows.
-            tag = {"status": "finished"}
-            if plan is not None and k is not None:
-                # Keep graded 0/n and n/n children visible even when they publish no training rows.
-                tag["prefix_pair"] = [plan.bucket / self._n, k / self._n]
             await fw.tq.async_kv_put(key=uid, partition_id="train", tag=tag)
         except BaseException:
             # The upstream adapter submits without waiting. Surface partial writes
@@ -203,9 +236,6 @@ class PrefixFramework(fw.GatewayAgentFramework):
             await fw.tq.async_kv_put(key=uid, partition_id="train", tag={"status": "failure"})
             raise
 
-        # Commit queue/controller changes only after the entire group was published.
-        if selected is not None:
-            sampler.replays.append((fields, selected))
-        elif plan is not None and k is not None:
-            sampler.observe_child(plan, k)
-        return accepted, len(errors)
+        if replaced:
+            sampler.observe_replacements(plan, successes, replaced)
+        return accepted, len(errors), attempts, replaced

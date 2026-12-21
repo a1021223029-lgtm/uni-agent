@@ -106,7 +106,7 @@ class Harness:
         action = await s.run_generation(request(raw_prompt), self)
         self.executions += 1
         replay = isinstance(s, PrefixSession) and s.plan is not None
-        obs = "different" if replay and self.drift and index == 0 else "file"
+        obs = "different" if replay and self.drift and index == 8 else "file"
         if self.anthropic:
             reply = anthropic_build_response(action, model="test")
             msg = {"role": "assistant", "content": reply["content"]}
@@ -117,7 +117,7 @@ class Harness:
             feedback = {"role": "tool", "tool_call_id": "a", "content": obs}
         await s.run_generation(request(raw_prompt + [msg, feedback]), self)
         parent_k = 0 if raw_prompt[0]["content"] == "unsolved" else self.parent_k
-        return fw.TaskResult(reward=int(index < (self.child_k if replay else parent_k)), finished=True)
+        return fw.TaskResult(reward=int(index - 8 < self.child_k if replay else index < parent_k), finished=True)
 
 
 class TestPrefixSampling(unittest.IsolatedAsyncioTestCase):
@@ -160,13 +160,15 @@ class TestPrefixSampling(unittest.IsolatedAsyncioTestCase):
         self.stats = stats
         self.assertFalse(self.h.actor._sessions)
         self.assertFalse(self.h.actor._session_policies)
-        self.assertEqual(self.h.executions - before, size * 8)
         if partition != "train":
             self.assertEqual(write.await_count, size * 8)
             return
-        self.assertEqual(stats["num_fresh_groups"] + stats["num_rerollout_groups"], size)
-        self.assertEqual(stats["requested_sessions"], size * 8)
-        self.assertEqual(stats["num_success_sessions"] + stats["num_failed_sessions"], size * 8)
+        self.assertEqual(stats["num_fresh_groups"], size)
+        requested = size * 8 + stats["num_rerollout_sessions"]
+        self.assertEqual(stats["requested_sessions"], requested)
+        self.assertEqual(self.h.executions - before, requested)
+        self.assertEqual(stats["num_success_sessions"] + stats["num_failed_sessions"], requested)
+        self.tags = [c.kwargs["tag"] for c in put.await_args_list if c.kwargs["tag"]["status"] == "finished"]
         self.assertEqual(write.await_count, (size - stats["num_filtered_groups"]) * 8)
         self.assertCountEqual(
             [c.kwargs["key"] for c in put.await_args_list if c.kwargs["tag"]["status"] != "running"],
@@ -220,29 +222,29 @@ class TestPrefixSampling(unittest.IsolatedAsyncioTestCase):
         ):
             stats = await self.agent._run_batch_rollouts(prompts, global_steps=1, partition_id="train", num_sessions=8)
         self.assertEqual(stats["num_failed_sessions"], 0)
-        self.assertEqual(stats["num_rerollout_groups"], 8)
+        self.assertEqual(stats["num_rerollout_groups"], 16)
         self.assertEqual(stats["num_filtered_groups"], 0)
-        self.assertEqual(self.h.generations, 64 * 3 + 64 * 2)
-        self.assertCountEqual(calls, [(replay, n) for replay in (False, True) for n in (1, 3, 5)] * 64)
+        self.assertEqual(stats["requested_sessions"], 160)
+        self.assertEqual(self.h.generations, 128 * 3 + 32 * 2)
+        self.assertCountEqual(calls, [(False, n) for n in (1, 3, 5)] * 128 + [(True, n) for n in (1, 3, 5)] * 32)
         groups = {}
         for call in self.agent._write_session_trajectories_to_tq.await_args_list:
             traj = call.kwargs["trajectories"][0]
             uid = int(call.kwargs["uid"])
             groups.setdefault(uid, []).append(traj.reward_score)
-            self.assertEqual(sum(traj.response_mask), 3 if uid < 8 else 2)
+            self.assertEqual(sum(traj.response_mask), 2 if call.kwargs["session_index"] in (2, 3) else 3)
         self.assertEqual(len(groups), 16)
         for rewards in groups.values():
-            self.assertEqual(rewards, [1, 1, 0, 0, 0, 0, 0, 0])
+            self.assertEqual(rewards, [1, 1, 1, 1, 0, 0, 0, 0])
 
     async def check_prefix(self):
         self.agent._dispatch_size = 1
-        rows = await self.batch("first-and-only-visit", size=2)
-        cold, replay = rows[:8], rows[8:]
-        self.assertEqual(sum(t.reward_score for t in cold), 1)
-        self.assertEqual(sum(t.reward_score for t in replay), 4)
-        self.assertEqual(cold[0].response_mask, [1, 0, 1])
-        self.assertEqual(self.h.executions, 16)
-        self.assertEqual(self.h.generations, 24)
+        rows = await self.batch("first-and-only-visit")
+        replay = rows[1:4]
+        self.assertEqual(sum(t.reward_score for t in rows), 4)
+        self.assertEqual(rows[0].response_mask, [1, 0, 1])
+        self.assertEqual(self.h.executions, 11)
+        self.assertEqual(self.h.generations, 19)
         for traj in replay:
             self.assertEqual(traj.prompt_ids, [103])
             self.assertEqual(traj.response_ids, [22])
@@ -261,48 +263,45 @@ class TestPrefixSampling(unittest.IsolatedAsyncioTestCase):
         self.h.drift = True
         with self.assertLogs("uni_agent.prefix_framework", level="INFO") as logs:
             self.agent._dispatch_size = 1
-            rows = await self.batch("retry", size=2)
+            rows = await self.batch("retry")
         self.assertEqual(len(rows), 8)
-        self.assertIn("prefix_sampling discard", str(logs.output))
-        self.assertEqual(self.h.executions, 16)
-        self.assertTrue(all(t.response_ids == [11, 102, 22] for t in rows))
+        self.assertIn("invalid replacement", str(logs.output))
+        self.assertEqual(self.h.executions, 11)
+        self.assertEqual(self.stats["num_replaced_sessions"], 2)
+        self.assertEqual(self.tags[0]["prefix_pair"], [1 / 8, 3 / 8])
+        self.assertEqual(rows[1].response_ids, [11, 102, 22])
 
     async def test_no_validation_replay(self):
         await self.batch("train")
         await self.batch("val", "val")
         self.assertIs(type(list(self.h.sessions.values())[-1]), GatewaySession)
-        self.assertEqual(self.h.generations, 32)
-        self.assertEqual(len(self.agent._prefix_sampler.replays), 1)
+        self.assertEqual(self.h.generations, 35)
 
-    async def test_child_uniform_updates_controller_without_publishing(self):
-        self.agent._dispatch_size = 1
-        self.h.child_k = 0
-        await self.batch("a", size=2)
-        self.assertEqual(self.stats["num_rerollout_groups"], 1)
-        self.assertAlmostEqual(self.agent._prefix_sampler.controllers[1].average, 0.475)
-        self.h.child_k = 8
-        await self.batch("b", size=2)
-        self.assertAlmostEqual(self.agent._prefix_sampler.controllers[1].average, 0.50125)
+    async def test_replacement_counts_and_no_reward_based_retry(self):
+        for mode in ("sync", "colocate_async", "separate_async"):
+            self.agent._trainer_mode = mode
+            for k, count in ((1, 3), (2, 2), (6, 2), (7, 3)):
+                for child_k in (0, 1, count):
+                    with self.subTest(mode=mode, k=k, child_k=child_k):
+                        self.h.parent_k = k
+                        self.h.child_k = child_k
+                        rows = await self.batch("group")
+                        final = k + child_k - (count if k > 4 else 0)
+                        self.assertEqual(len(rows), 8)
+                        self.assertEqual(sum(t.reward_score for t in rows), final)
+                        self.assertEqual(self.stats["requested_sessions"], 8 + count)
+                        self.assertEqual(self.stats["num_replaced_sessions"], count)
+                        self.assertEqual(self.tags[0]["prefix_pair"], [k / 8, final / 8])
+                        # Even a continuation with the original slot's reward must replace its trajectory.
+                        for i, t in enumerate(rows):
+                            replaced = (k <= i < k + count) if k < 4 else i < count
+                            self.assertEqual(t.response_ids, [22] if replaced else [11, 102, 22])
 
-    async def test_no_recursive_child(self):
-        self.h.parent_k = 7
-        self.h.child_k = 2
-        self.agent._dispatch_size = 1
-        await self.batch("easy", size=2)
-        self.assertFalse(self.agent._prefix_sampler.replays)
-        self.assertEqual(self.h.executions, 16)
-        self.assertAlmostEqual(self.agent._prefix_sampler.controllers[7].average, 0.4875)
-
-    async def test_next_batch_replay_has_priority_then_deferred(self):
-        await self.batch("a", content="A")
-        replay = await self.batch("b", step=2, content="B")
-        self.assertTrue(all(t.response_ids == [22] for t in replay))
-        self.assertEqual(self.stats["num_rerollout_groups"], 1)
-        write = self.agent._write_session_trajectories_to_tq
-        self.assertEqual(write.await_args.kwargs["sample_fields"]["raw_prompt"][0]["content"], "A")
-        await self.batch("c", step=3, content="C")
-        self.assertEqual(write.await_args.kwargs["sample_fields"]["raw_prompt"][0]["content"], "B")
-        self.assertEqual(self.agent._prefix_sampler.deferred[0]["raw_prompt"][0]["content"], "C")
+    async def test_no_displaced_tasks(self):
+        for step, content in enumerate("ABC", 1):
+            await self.batch(content, step=step, content=content)
+            write = self.agent._write_session_trajectories_to_tq
+            self.assertEqual(write.await_args.kwargs["sample_fields"]["raw_prompt"][0]["content"], content)
 
     async def test_all_filtered_stops_without_refill(self):
         self.h.parent_k = 0
@@ -315,28 +314,16 @@ class TestPrefixSampling(unittest.IsolatedAsyncioTestCase):
                 await self.agent.generate_sequences([row])
         self.assertEqual(len(self.h.sessions), 8)
 
-    def test_mixed_fifo_budget(self):
-        sampler = self.agent._prefix_sampler
-        plan = Plan(1, (("obs", "action"),), "handoff")
-        for i in range(12):
-            sampler.replays.append((dict(self.fields, uid=str(i), task_number=i), plan))
-        rows = [dict(self.fields, uid=f"b{i}", task_number=i + 12) for i in range(64)]
-        jobs = sampler.assemble(rows)
-        self.assertEqual([fields["uid"] for fields, _ in jobs], [row["uid"] for row in rows])
-        self.assertEqual([fields["task_number"] for fields, _ in jobs], list(range(64)))
-        self.assertEqual([p for _, p in jobs], [plan] * 12 + [None] * 52)
-        self.assertEqual([item["task_number"] for item in sampler.deferred], list(range(64, 76)))
-
     async def test_budget_64x8(self):
         self.agent._dispatch_size = 32
         await self.batch("parent", size=64)
-        self.assertEqual(len(self.h.sessions), 512)
-        self.assertEqual(self.stats["num_rerollout_groups"], 32)
-        self.assertEqual(self.stats["num_fresh_groups"], 32)
+        self.assertEqual(len(self.h.sessions), 704)
+        self.assertEqual(self.stats["num_rerollout_groups"], 64)
+        self.assertEqual(self.stats["num_fresh_groups"], 64)
         self.agent._prefix_sampler = None
         self.h.parent_k = 8
         await self.batch("baseline", size=64)
-        self.assertEqual(len(self.h.sessions), 1024)
+        self.assertEqual(len(self.h.sessions), 1216)
         self.assertEqual(self.stats["num_filtered_groups"], 64)
         self.assertEqual(self.stats["num_success_outputs"], 0)
 
@@ -350,7 +337,7 @@ class TestPrefixSampling(unittest.IsolatedAsyncioTestCase):
         await self.check_verl_mixed_batch("separate_async")
 
     async def check_verl_mixed_batch(self, mode):
-        """Two fresh groups and one replay spend three slots. A flat group writes no rows."""
+        """Three prompt groups trigger two partial replays. A flat group writes no rows."""
         self.agent._trainer_mode = mode
         self.agent._dispatch_size = 2
         from verl.trainer.ppo.v1 import replay_buffer as rb
@@ -390,8 +377,8 @@ class TestPrefixSampling(unittest.IsolatedAsyncioTestCase):
         self.agent._extract_sample_fields = lambda prompts, sample_index: prompts[sample_index]
         with patch.object(fw, "tq", queue), patch.object(fw, "_list_of_tq_fields_to_tensordict", list):
             stats = await self.agent._run_batch_rollouts(prompts, global_steps=1, partition_id="train", num_sessions=8)
-        self.assertEqual(stats["num_rerollout_groups"], 1)
-        self.assertEqual(self.h.executions, 24)
+        self.assertEqual(stats["num_rerollout_groups"], 2)
+        self.assertEqual(self.h.executions, 30)
         self.assertEqual(len(rows), 16)
         with patch.object(rb, "tq", queue), patch.object(rb, "KVBatchMeta", NS):
             buffer = BudgetSyncBuffer if mode == "sync" else BudgetAsyncBuffer
@@ -489,8 +476,6 @@ class TestPrefixSampling(unittest.IsolatedAsyncioTestCase):
 
     async def test_overlapping_dispatches_use_distinct_prefixes(self):
         self.agent._trainer_mode = "colocate_async"
-        await self.batch("initial", size=2)
-        self.assertEqual(len(self.agent._prefix_sampler.replays), 2)
         with patch.object(fw, "tq", NS(async_kv_put=AsyncMock())):
             stats = await asyncio.gather(
                 *(
@@ -501,8 +486,7 @@ class TestPrefixSampling(unittest.IsolatedAsyncioTestCase):
                 )
             )
         self.assertEqual([s["num_rerollout_groups"] for s in stats], [1, 1])
-        self.assertFalse(self.agent._prefix_sampler.replays)
-        self.assertEqual(self.h.executions, 32)
+        self.assertEqual(self.h.executions, 22)
 
     async def test_no_child_for_balanced_or_uniform(self):
         for k in (0, 3, 4, 5, 8):
@@ -551,10 +535,10 @@ class TestPrefixSampling(unittest.IsolatedAsyncioTestCase):
             stats = await self.agent._run_batch_rollouts(
                 [self.fields, dict(self.fields, uid="2")], global_steps=1, partition_id="train", num_sessions=4
             )
-        self.assertEqual(stats["num_rerollout_groups"], 1)
-        self.assertEqual(stats["requested_sessions"], 8)
+        self.assertEqual(stats["num_rerollout_groups"], 2)
+        self.assertEqual(stats["requested_sessions"], 10)
         self.assertEqual(stats["num_success_outputs"], 8)
-        self.assertEqual(self.h.generations, 12)
+        self.assertEqual(self.h.generations, 18)
         self.assertEqual(set(self.agent._prefix_sampler.controllers), {1, 3})
 
     async def test_replay_mismatch_cannot_be_bypassed_by_retry(self):
@@ -572,20 +556,20 @@ class TestPrefixSampling(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.h.generations, 0)
         self.assertEqual(await session.finalize(), [])
 
-    async def test_partial_tq_write_does_not_enqueue_replay(self):
+    async def test_partial_tq_write_does_not_update_controller(self):
         self.agent._write_session_trajectories_to_tq.side_effect = [None, RuntimeError("write failed")]
         put = AsyncMock()
         with patch.object(fw, "tq", NS(async_kv_put=put)), self.assertRaisesRegex(RuntimeError, "write failed"):
             await self.agent._run_batch_rollouts([self.fields], global_steps=1, partition_id="train", num_sessions=8)
         self.assertEqual(put.await_args.kwargs["tag"]["status"], "failure")
-        self.assertFalse(self.agent._prefix_sampler.replays)
+        self.assertEqual(self.agent._prefix_sampler.controllers[1].average, 0.5)
 
     async def test_failed_terminal_marker_does_not_commit_prefix(self):
         put = AsyncMock(side_effect=[None, RuntimeError("terminal failed"), None])
         with patch.object(fw, "tq", NS(async_kv_put=put)), self.assertRaisesRegex(RuntimeError, "terminal failed"):
             await self.agent._run_batch_rollouts([self.fields], global_steps=1, partition_id="train", num_sessions=8)
         self.assertEqual(put.await_args.kwargs["tag"]["status"], "failure")
-        self.assertFalse(self.agent._prefix_sampler.replays)
+        self.assertEqual(self.agent._prefix_sampler.controllers[1].average, 0.5)
 
     async def test_no_prefix_on_subagent(self):
         request = {

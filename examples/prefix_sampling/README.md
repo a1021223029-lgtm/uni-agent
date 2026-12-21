@@ -34,17 +34,17 @@ HARNESS=toy TOY_K=2 TRAINER_MODE=sync \
   ++actor_rollout_ref.rollout.custom.agent_framework.prefix_sampling=true
 ```
 
-The usual prefix flag is required for replay. For the matched control replace it with `++actor_rollout_ref.rollout.custom.agent_framework.fixed_rollout_budget=true`. Both async trainer modes use the same toy settings.
+The usual prefix flag is required for replay. For the no-replay control replace it with `++actor_rollout_ref.rollout.custom.agent_framework.fixed_rollout_budget=true`. Both async trainer modes use the same toy settings.
 
 - The launcher uses the bundled [16-row JSONL](toy.jsonl) for both splits, ignoring `TRAIN_FILE`, `TEST_FILE`, `TASK_CONFIG` and `SANDBOX`. It runs one training step, with no warmup, validation, checkpoint loading or saving. Leave the batch and step settings unchanged for this check.
-- Each episode sends three chat requests through the real Gateway. The runner simulates a terminal with two deterministic observations. The first `TOY_K` rollout slots in every group receive 1, all others receive 0 regardless of their answer. Set `TOY_K` to 1, 2, 6 or 7 out of 8. The first two values select a successful trace and the last two a failed trace. This synthetic reward checks execution only. Do not use it for model evaluation or resume training from this run.
-- With valid generations the first eight groups enqueue one prefix each. The next eight groups replay the first assistant response and generate turns two and three. Inspect the **framework worker** logs for `prefix_sampling replay bucket=2 turns=1 k=2` (default) and the following submission counters:
+- Each episode makes three Gateway requests. The toy assigns reward 1 to the first `TOY_K` original slots and 0 to the others. Extra episodes simulate the minority reward to exercise replacement. This is synthetic and cannot measure policy improvement.
+- At `TOY_K=2`, 16 groups each start with eight sessions and sample two continuations from one successful prefix. Each continuation reuses turn one and generates two new turns. The final groups each have four successes. Check the worker counters across the submission:
 
 ```text
-fresh_groups=8 rerollout_groups=8 requested_sessions=128 filtered_groups=0 training_rows=128
+fresh_groups=16 rerollout_groups=16 requested_sessions=160 filtered_groups=0 training_rows=128 rerollout_sessions=32 replaced_sessions=32
 ```
 
-The matched control should show 16 fresh and zero replay groups. Both make 384 chat requests. The replay run needs 320 fresh model calls, versus 384 in the control. Confirm the trainer completes the update. A different count, failed request or truncated response means the check did not pass. This test does not exercise real sandbox state restoration or tool execution.
+This example makes 480 chat requests and 448 fresh model calls. The no-replay control makes 384 requests and 384 model calls. Both produce 128 training rows. This smoke test does not exercise real sandbox state restoration.
 
 ## Qwen3.8-27B on 32 GPUs
 
@@ -78,7 +78,7 @@ EXP_NAME=q38_prefix_smoke bash "$recipe" \
   ++actor_rollout_ref.rollout.custom.agent_framework.prefix_sampling=true
 ```
 
-After that job finishes, run the matched baseline with a different output directory.
+After that job finishes, run the no-replay baseline with a different output directory.
 
 ```bash
 EXP_NAME=q38_baseline_smoke bash "$recipe" \
@@ -91,17 +91,27 @@ EXP_NAME=q38_baseline_smoke bash "$recipe" \
 
 ## Experiment controls
 
-- Omit the flag or set it to `false` for the regular recipe. For a matched baseline, **replace** the flag with `++actor_rollout_ref.rollout.custom.agent_framework.fixed_rollout_budget=true`. This uses identical filtering and budget accounting with no replay.
+- Omit the flag or set it to `false` for the regular recipe. For a no-replay baseline, **replace** the flag with `++actor_rollout_ref.rollout.custom.agent_framework.fixed_rollout_budget=true`. This keeps the same fresh prompt count and filtering. Partial replay spends additional rollout sessions.
 - `uni_agent.train` configures the framework and sampler before entering verl PPO. Sync uses `BudgetSyncBuffer`. Both async modes use `BudgetAsyncBuffer` with the wait strategy. Keep `train_batch_size = parameter_sync_step Ã— ppo_mini_batch_size` in separate async. Multi-policy training has a different entry point.
-- Each submission spends `number of prompt groups Ã— rollout.n` sessions before filtering. A replay takes the next available group slot and displaces a fresh task. Replays never produce another replay. Validation follows the original framework. No replacement sampling occurs for filtered groups. A partial write or an update with zero usable rows stops training.
-- By default each submission is one wave. For earlier replay within a large submission, optionally set `++actor_rollout_ref.rollout.custom.agent_framework.rollout_dispatch_size=32`. Async workers can have several submissions in flight. Include warmup submissions and report unfinished work separately.
-- Inspect `prefix_sampling submission_step=`, `start`, `replay` and `discard` logs. Check that fresh plus replay groups match the requested group count and that the baseline has zero replay groups. Compare actual decode tokens, tool time and optimizer updates separately.
+- Each prompt starts with `rollout.n` fresh sessions. Once graded, the group uses one minority trajectory as a shared prefix. The first majority slots in rollout order are selected before any continuations are sampled. Every graded continuation replaces its assigned slot regardless of reward. On a failed or ungradable replay, keep that slot's original trajectory. No retries or recursive replay.
+- A group publishes its final rows under the original UID only after all attempts finish. No other prompts are displaced. Validation is unchanged. `rollout_dispatch_size` only limits the number of prompt groups per wave. Async comparisons should account for warmup and unfinished work.
+- In `prefix_sampling submission_step=` logs, `rerollout_groups` counts a subset of `fresh_groups`. Actual sessions equal `fresh_groups × rollout.n + rerollout_sessions`. Compare compute separately.
+
+| Original successes (n=8) | Prefix | Slots replaced | Total sessions | Possible final successes |
+| --- | --- | --- | --- | --- |
+| 0 or 8 | None | 0 | 8 | Filtered |
+| 1 | Success | 3 failures | 11 | 1–4 |
+| 2 | Success | 2 failures | 10 | 2–4 |
+| 3–5 | None | 0 | 8 | Unchanged |
+| 6 | Failure | 2 successes | 10 | 4–6 |
+| 7 | Failure | 3 successes | 11 | 4–7 |
+
 
 ## Task requirements
 
 Use a single linear gateway session per rollout, with repeatable initial state, at least two model turns for a reusable trace, and binary rewards. There is no task-name, image or instance-ID check. Each replay re-executes tools in a fresh episode. Messages and tool schemas must match through the first fresh model request. Only the continuation contributes to loss. Changed observations, timestamps, parallel calls and unstable tool IDs can invalidate a replay. Matching messages cannot verify hidden sandbox state.
 
-Use a constant `rollout.n >= 3`. With eight samples the sampler picks a success from groups with 1â€“2 successes or a failure from groups with 6â€“7 successes. For other group sizes it uses the minority outcome when its count is between 1 and `max(1, floor(n / 4))`. Recipes defaulting to two samples, such as DeepEyes, need a larger group (e.g. `ROLLOUT_N=4`) and compatible rewards. The queues and per-bucket controllers live in worker memory. Monitor deferred tasks and memory usage. They are lost on restart.
+Use a constant `rollout.n >= 3`. With eight samples the sampler picks a success from groups with 1â€“2 successes or a failure from groups with 6â€“7 successes. For other group sizes it uses the minority outcome when its count is between 1 and `max(1, floor(n / 4))`. Recipes defaulting to two samples, such as DeepEyes, need a larger group (e.g. `ROLLOUT_N=4`) and compatible rewards. For other sizes the number of attempts is `ceil(abs(k - n/2))` in eligible buckets. Controllers track graded continuation outcomes and reset on worker restart.
 
 ## CPU checks
 
@@ -115,9 +125,9 @@ The config tests compose the pinned verl YAML. Rollout tests use simulated gener
 ## Paired pass rates in W&B
 
 Search for `prefix/` in the trainer run. With the W&B logger enabled, sync and both async modes
-report four metrics per trainer step with at least one graded replay. Each replay contributes
-once, paired with its own parent, including all-fail and all-pass children filtered out of training.
-Incomplete or ungradable pairs are excluded.
+report four metrics. A group with at least one valid replacement contributes one pair, using
+the original and final full-group success rates. If no replacements are valid the group is omitted.
+The final group includes unchanged slots, including any retained after replay errors.
 
 - `prefix/parent_pass_rate` and `prefix/rerollout_pass_rate` average the group pass fractions.
 - `prefix/distance_to_50_before` and `prefix/distance_to_50_after` average `abs(group_pass_rate - 0.5)`.

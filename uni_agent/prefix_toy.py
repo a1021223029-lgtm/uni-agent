@@ -8,7 +8,7 @@ from uni_agent.tasks import TaskResult
 
 
 async def run_toy(*, session, raw_prompt, model_name, successes, **_):
-    # The framework assigns the same zero-based rollout slots to parents and replays.
+    # The toy launcher uses n=8. Extra episodes simulate the minority outcome.
     # Never put this index or the target reward into the model's message history.
     match = re.fullmatch(r"session-sample-\d+-rollout-(\d+)-[0-9a-f]+", session.session_id)
     if not match or not session.base_url:
@@ -32,4 +32,5 @@ async def run_toy(*, session, raw_prompt, model_name, successes, **_):
                 observation = ("File opened. Reply only READ.", "File checked. Reply only DONE.")[turn]
                 messages.append({"role": "user", "content": observation})
 
-    return TaskResult(reward=float(slot < successes), finished=True)
+    passed = slot < successes if slot < 8 else successes < 4
+    return TaskResult(reward=float(passed), finished=True)
