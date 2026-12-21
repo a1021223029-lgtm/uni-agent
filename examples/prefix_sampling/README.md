@@ -109,7 +109,9 @@ EXP_NAME=q38_baseline_smoke bash "$recipe" \
 
 ## Task requirements
 
-Use a single linear gateway session per rollout, with repeatable initial state, at least two model turns for a reusable trace, and binary rewards. There is no task-name, image or instance-ID check. Each replay re-executes tools in a fresh episode. Messages and tool schemas must match through the first fresh model request. Only the continuation contributes to loss. Changed observations, timestamps, parallel calls and unstable tool IDs can invalidate a replay. Matching messages cannot verify hidden sandbox state.
+Use a single linear gateway session per rollout, with repeatable initial state, at least two model turns for a reusable trace, and binary rewards. There is no task-name, image or instance-ID check. Each replay re-executes tools in a fresh episode. Messages and tool schemas must match through the first fresh model request. Comparison ignores only the parent directory timestamp in adjacent GNU-style `.` and `..` long listing entries in tool output. The actual prompt stays unchanged. Other observation changes, parallel calls and unstable tool IDs can invalidate a replay. Matching messages cannot verify hidden sandbox state.
+
+Only the continuation contributes to loss. A gateway rollback in the live continuation is allowed if one valid chain with trainable tokens survives. A fresh trajectory with rollback cannot supply a prefix because its captured actions include discarded output.
 
 Use a constant `rollout.n >= 3`. With eight samples the sampler picks a success from groups with 1–2 successes or a failure from groups with 6–7 successes. For other group sizes it uses the minority outcome when its count is between 1 and `max(1, floor(n / 4))`. Recipes defaulting to two samples, such as DeepEyes, need a larger group (e.g. `ROLLOUT_N=4`) and compatible rewards. For other sizes the number of attempts is `ceil(abs(k - n/2))` in eligible buckets. Controllers track graded continuation outcomes and reset on worker restart.
 

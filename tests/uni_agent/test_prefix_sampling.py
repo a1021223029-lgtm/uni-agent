@@ -541,6 +541,43 @@ class TestPrefixSampling(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.h.generations, 18)
         self.assertEqual(set(self.agent._prefix_sampler.controllers), {1, 3})
 
+    async def test_replay_live_rollback_keeps_corrected_chain_only(self):
+        codec = FakeCodec()
+        codec.turn_separator, codec.generation_prompt = [], [102]
+        for replay in (True, False):
+            s = PrefixSession(SessionHandle("s"), codec, metadata={"prefix_sampling": {"plan": None}})
+            messages = [{"role": "user", "content": "start"}]
+            request = {"messages": messages, "tools": None, "sampling_params": {"logprobs": True}}
+            if replay:
+                key = s._key(request)
+                s.plan = Plan(2, ((key, NS()),), key)
+                await s.run_generation(request, self.h)
+            first = await s.run_generation(request, self.h)
+            messages = messages + [first.assistant_msg, {"role": "tool", "tool_call_id": "a", "content": "ok"}]
+            await s.run_generation({**request, "messages": messages}, self.h)
+            # Mini drops the non-tool response and requests a correction.
+            messages = messages + [{"role": "user", "content": "No tool calls found"}]
+            await s.run_generation({**request, "messages": messages}, self.h)
+            (traj,) = await s.finalize()
+            self.assertEqual(s._rollback_count, 1)
+            self.assertEqual(sum(traj.response_mask), 2)
+            self.assertEqual(len(traj.response_mask), len(traj.response_ids))
+            self.assertNotIn("_ps_trace", traj.extra_fields)
+
+    def test_only_parent_mtime_in_tool_listing_is_ignored(self):
+        s = PrefixSession(SessionHandle("s"), FakeCodec(), metadata={"prefix_sampling": {"plan": None}})
+        listing = "drwxr-xr-x 1 root root   26 Dec 21 05:16 .\ndrwxr-xr-x 1 root root   76 Dec 21 06:54 .."
+
+        def key(text, role="tool"):
+            return s._key({"messages": [{"role": role, "content": text}], "tools": None})
+
+        changed = listing.replace("06:54", "07:08")
+        self.assertEqual(key(listing), key(changed))
+        self.assertNotEqual(key(listing, "user"), key(changed, "user"))
+        for other in (changed.replace("05:16", "05:17"), changed.replace("76", "77"), changed + "\nerror"):
+            self.assertNotEqual(key(listing), key(other))
+        self.assertNotEqual(key(listing + "file"), key(changed + "file"))
+
     async def test_replay_mismatch_cannot_be_bypassed_by_retry(self):
         request = {"messages": self.fields["raw_prompt"], "tools": None, "sampling_params": {}}
         session = PrefixSession(SessionHandle("s"), FakeCodec(), metadata={"prefix_sampling": {"plan": None}})
