@@ -111,3 +111,17 @@ python -m pytest -q tests/uni_agent/test_prefix_config_on_cpu.py tests/uni_agent
 ```
 
 The config tests compose the pinned verl YAML. Rollout tests use simulated generation and storage. Run a short distributed job with the chosen harness before scaling up.
+
+## Paired pass rates in W&B
+
+Search for `prefix/` in the trainer run. With the W&B logger enabled, sync and both async modes
+report four metrics per trainer step with at least one graded replay. Each replay contributes
+once, paired with its own parent, including all-fail and all-pass children filtered out of training.
+Incomplete or ungradable pairs are excluded.
+
+- `prefix/parent_pass_rate` and `prefix/rerollout_pass_rate` average the group pass fractions.
+- `prefix/distance_to_50_before` and `prefix/distance_to_50_after` average `abs(group_pass_rate - 0.5)`.
+  A smaller value after replay means groups moved closer to the target on average.
+
+The 27B toy script defaults to console logging. To include W&B, append
+`"trainer.logger=['console','wandb']"` and enable W&B in the Ray runtime environment.

@@ -259,7 +259,7 @@ class TestPrefixSampling(unittest.IsolatedAsyncioTestCase):
 
     async def test_drift_drops_child_preserves_parent(self):
         self.h.drift = True
-        with self.assertLogs(level="INFO") as logs:
+        with self.assertLogs("uni_agent.prefix_framework", level="INFO") as logs:
             self.agent._dispatch_size = 1
             rows = await self.batch("retry", size=2)
         self.assertEqual(len(rows), 8)
@@ -376,7 +376,7 @@ class TestPrefixSampling(unittest.IsolatedAsyncioTestCase):
         queue = NS(
             async_kv_put=put,
             async_kv_batch_put=put_batch,
-            kv_list=lambda: {"train": tags},
+            kv_list=lambda partition_id=None: {"train": tags},
             kv_clear=clear,
             kv_batch_get=read,
         )
@@ -405,10 +405,52 @@ class TestPrefixSampling(unittest.IsolatedAsyncioTestCase):
             )
             self.assertIsNone(sampler.refill_fn)
             sampler._wait_for_next_poll = lambda *args: self.fail("unexpected wait for another prompt")
-            batch, _ = sampler.sample(global_steps=1, partition_id="train", batch_size=3)
+            batch, metrics = sampler.sample(global_steps=1, partition_id="train", batch_size=3)
+        self.assertEqual(metrics["prefix/parent_pass_rate"], 1 / 8)
+        self.assertEqual(metrics["prefix/rerollout_pass_rate"], 4 / 8)
+        self.assertEqual(metrics["prefix/distance_to_50_before"], 3 / 8)
+        self.assertEqual(metrics["prefix/distance_to_50_after"], 0)
         self.assertEqual(len(batch.keys), 16)
         self.assertCountEqual([rows[key]["uid"] for key in batch.keys], ["A"] * 8 + ["C"] * 8)
         self.assertNotIn("B", tags)
+
+    def test_metrics_across_async_updates_include_filtered_children(self):
+        from verl.trainer.ppo.v1 import replay_buffer as rb
+
+        sampler = BudgetAsyncBuffer(
+            trainer_mode="separate_async",
+            trainer_config={"parameter_sync_step": 2},
+            max_off_policy_threshold=3,
+            max_off_policy_strategy="wait",
+            sampler_kwargs={},
+        )
+        tags = {}
+
+        def clear(keys, partition_id):
+            for key in keys:
+                tags.pop(key)
+
+        def sample(step, pairs):
+            tags.clear()
+            for uid, pair in zip("ABC", pairs, strict=True):
+                tags[uid] = {"is_prompt": True, "status": "finished", "global_steps": step}
+                if pair:
+                    tags[uid]["prefix_pair"] = pair
+                if not pair or 0 < pair[1] < 1:
+                    tags[uid + "_0_0"] = {}
+            return sampler.sample(step, "train", 3)[1]
+
+        queue = NS(kv_list=lambda partition_id=None: {"train": tags}, kv_clear=clear)
+        with patch.object(rb, "tq", queue), patch.object(rb, "KVBatchMeta", NS):
+            first = sample(1, [(0.25, 0.5), None, None])
+            self.assertNotIn("prefix/parent_pass_rate", first)
+            metrics = sample(1, [(0.75, 1), (0.125, 0), None])
+            self.assertAlmostEqual(metrics["prefix/parent_pass_rate"], 1.125 / 3)
+            self.assertAlmostEqual(metrics["prefix/rerollout_pass_rate"], 0.5)
+            self.assertAlmostEqual(metrics["prefix/distance_to_50_before"], 0.875 / 3)
+            self.assertAlmostEqual(metrics["prefix/distance_to_50_after"], 1 / 3)
+            for _ in range(2):
+                self.assertFalse(any(k.startswith("prefix/") for k in sample(2, [None] * 3)))
 
     def test_async_does_not_refill_or_train_partial_writes(self):
         from verl.trainer.ppo.v1 import replay_buffer as rb
@@ -423,7 +465,7 @@ class TestPrefixSampling(unittest.IsolatedAsyncioTestCase):
         )
         sampler._wait_for_next_poll = lambda *args: self.fail("unexpected poll")
         tags = {"A": {"status": "failure", "is_prompt": True, "global_steps": 1}, "A_0_0": {}}
-        queue = NS(kv_list=lambda: {"train": tags}, kv_clear=lambda **kw: None)
+        queue = NS(kv_list=lambda partition_id=None: {"train": tags}, kv_clear=lambda **kw: None)
         with patch.object(rb, "tq", queue), patch.object(rb, "KVBatchMeta", NS):
             with self.assertRaisesRegex(RuntimeError, "framework error"):
                 sampler.sample(global_steps=1, partition_id="train", batch_size=1)

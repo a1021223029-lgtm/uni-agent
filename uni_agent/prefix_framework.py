@@ -192,7 +192,11 @@ class PrefixFramework(fw.GatewayAgentFramework):
                 )
             selected = sampler.select(outcomes, k) if sampler and plan is None else None
             # Filtered groups close a reserved slot without publishing training rows.
-            await fw.tq.async_kv_put(key=uid, partition_id="train", tag={"status": "finished"})
+            tag = {"status": "finished"}
+            if plan is not None and k is not None:
+                # Keep graded 0/n and n/n children visible even when they publish no training rows.
+                tag["prefix_pair"] = [plan.bucket / self._n, k / self._n]
+            await fw.tq.async_kv_put(key=uid, partition_id="train", tag=tag)
         except BaseException:
             # The upstream adapter submits without waiting. Surface partial writes
             # and framework errors to the driver through the budget sampler.
