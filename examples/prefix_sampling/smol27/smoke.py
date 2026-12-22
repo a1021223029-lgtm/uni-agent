@@ -9,8 +9,8 @@ from aiohttp import web
 from uni_agent.smolclient import run
 
 
-async def test():
-    row = pq.read_table(Path(os.environ["R"]) / "train.parquet").to_pylist()[0]
+async def test(path):
+    row = pq.read_table(path).to_pylist()[0]
 
     i = 0
 
@@ -75,4 +75,6 @@ async def test():
     print(result)
 
 
-asyncio.run(test())
+asyncio.run(test(Path(os.environ["R"]) / "train.parquet"))
+if os.getenv("PAIR_ID"):
+    asyncio.run(test("/shared_nfs/chushi/ps-run/data/smol27-v1/ready/eval.parquet"))

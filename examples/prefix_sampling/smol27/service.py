@@ -82,7 +82,7 @@ async def grade(task, cfg, answer):
 
 async def run(*, session, raw_prompt, tools_kwargs, model_name, **kw):
     task = Path(tools_kwargs["task"]["metadata"]["task_path"]).resolve()
-    if task.parent != ROOT / "raw/train/tasks":
+    if task.parent not in {ROOT / "raw/train/tasks", ROOT / "raw/eval/tasks"}:
         raise ValueError("Unexpected task root")
     cfg = tomllib.loads((task / "task.toml").read_text())
     inputs = W / "inputs" / cfg["environment"]["env"]["BUCKET_PREFIX"] / "input"

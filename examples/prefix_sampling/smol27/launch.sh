@@ -10,6 +10,26 @@ D=/mnt/m2m_nobackup/chushi-ab$job
 export R=/home/chushi/ps-run/ab$job W=$D/sm5
 data=/shared_nfs/chushi/ps-run/data/smol27-v1
 source_train=${TRAIN_SOURCE:-/home/chushi/ps-run/ab455729/train.parquet}
+role=pilot
+if (( $# > 1 )); then
+    # Both nodes use the same attempt ID and node-local W. R holds per-node logs.
+    [[ $# == 6 ]] || { echo "Expected JOB ROLE PAIR_ID ATTEMPT MODE INFER_TP" >&2; exit 2; }
+    role=$2; pair=$3; attempt=$4; arm=$5; tp=$6
+    [[ $role =~ ^(head|worker)$ && $pair =~ ^[A-Za-z0-9_-]+$ && $attempt =~ ^[0-9]+$ ]]
+    [[ $arm =~ ^(baseline|prefix)$ && $tp =~ ^(2|4|8)$ ]]
+    base=/shared_nfs/chushi/ps-run/ab100/$pair
+    shared=$base/$arm/attempt-$attempt
+    mkdir -p "$shared"
+    if [[ $arm == prefix ]]; then
+        test -s "$base/baseline/complete" || { echo "Baseline has not finished 100 steps"; exit 1; }
+    fi
+    test ! -e "$base/$arm/complete"
+    R=$shared/$role
+    D=/mnt/m2m_nobackup/ab100-$arm-$attempt
+    W=$D/sm5
+    source_train="$base/data/train.parquet"
+    test -f "$base/data/ready"
+fi
 test -r "$HOME/.ray/auth_token"
 test -r "$data/ready/eval.parquet"
 test -r "$source_train"
@@ -30,7 +50,14 @@ sed '/env_cfg\["timeout"\] = DEFAULT_ACTION_TIMEOUT/a\        env_cfg["cwd"] = "
     "$W/repo/examples/mini_swe_agent/run_agent.py" > "$W/tools/run_agent.py"
 grep -Fq 'env_cfg["cwd"] = "/workdir"' "$W/tools/run_agent.py"
 cp "$source_train" "$R/train.parquet"
-echo "862c8959ecf3fcb59b8967b65008ba316f025eb7476163b62e8ccd2b1da893b4  $R/train.parquet" | sha256sum -c -
+if [[ $role == pilot ]]; then
+    echo "862c8959ecf3fcb59b8967b65008ba316f025eb7476163b62e8ccd2b1da893b4  $R/train.parquet" | sha256sum -c -
+else
+    (cd "$base/data" && sha256sum -c manifest.sha256)
+    cmp "$source_train" "$R/train.parquet"
+    printf '%s\n' "$tp" >> "$R/revision"
+    hostname > "$R/hostname"
+fi
 cp -r "$data/inputs" "$W/inputs"
 
 # Copy a standalone interpreter, never install packages into a shared Python.
@@ -53,9 +80,29 @@ apptainer build --sandbox image docker://verlai/verl:rocm7.14_torch2.12_release_
 inside=(apptainer exec --cleanenv --bind "$W:$W" --bind "$W/tmp:/tmp"
     --bind /shared_nfs/chushi/ps-run:/shared_nfs/chushi/ps-run --bind "$R:$R"
     --env "SPUR_JOB_ID=$job" --env "W=$W" --env "R=$R"
-    --env "PYTHONPATH=$W/repo:$W/repo/verl" --pwd "$W/repo" image)
+    --env "PYTHONPATH=$W/repo:$W/repo/verl" --pwd "$W/repo")
+if [[ $role != pilot ]]; then inside+=(--env "PAIR_ID=$pair" --env "INFER_TP=$tp"); fi
+inside+=(image)
 "$W/svc/bin/python" -u "$here/service.py" > "$R/service.log" 2>&1 &
 svc=$!
+if [[ $role != pilot ]]; then
+    trap 'kill "$svc" 2>/dev/null || true' EXIT
+    for i in {1..60}; do [[ -S $W/episode.sock ]] && break; sleep 1; done
+    "${inside[@]}" bash "$here/run.sh" smoke > "$R/smoke.log" 2>&1
+    if [[ $role == worker ]]; then
+        for i in {1..360}; do [[ -s $shared/head/address ]] && break; sleep 5; done
+        cmp "$R/revision" "$shared/head/revision"
+        ! cmp -s "$R/hostname" "$shared/head/hostname" || exit 1
+        export APPTAINERENV_HEAD_IP
+        APPTAINERENV_HEAD_IP=$(cat "$shared/head/address")
+        "${inside[@]}" bash "$here/run.sh" worker > "$R/worker.log" 2>&1 &
+        worker=$!
+        trap 'kill "$worker" "$svc" 2>/dev/null || true' EXIT
+        while [[ ! -e $shared/stop ]]; do kill -0 "$worker" "$svc"; sleep 15; done
+        exit 0
+    fi
+    if [[ $arm == prefix ]]; then cmp "$base/baseline/complete" "$R/revision"; fi
+fi
 "${inside[@]}" bash "$here/run.sh" head > "$R/head.log" 2>&1 &
 head_pid=$!
 trap 'kill "$head_pid" "$svc" 2>/dev/null || true' EXIT
@@ -66,6 +113,20 @@ for attempt in {1..120}; do
 done
 test -S "$W/episode.sock"
 grep -q 'Ray runtime started' "$R/head.log"
+if [[ $role == head ]]; then
+    trap 'touch "$shared/stop"; kill "$head_pid" "$svc" 2>/dev/null || true' EXIT
+    "${inside[@]}" /opt/venv/bin/python -c 'import ray; print(ray.util.get_node_ip_address())' > "$R/address.tmp"
+    mv "$R/address.tmp" "$R/address"
+    "${inside[@]}" bash "$here/run.sh" wait_cluster
+    date -u >> "$R/times"
+    "${inside[@]}" bash "$here/run.sh" "$arm" > "$R/$arm.run" 2>&1
+    log="$R/$(cat "$R/$arm.jobid").log"
+    grep -q succeeded "$R/$arm.run"
+    grep -q 'step:100 - ' "$log"
+    date -u >> "$R/times"
+    cp "$R/revision" "$base/$arm/complete"
+    exit 0
+fi
 "${inside[@]}" bash "$here/run.sh" smoke > "$R/smoke.log" 2>&1
 for mode in baseline prefix; do
     date -u >> "$R/times"
