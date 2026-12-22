@@ -49,13 +49,14 @@ export USE_DYNAMIC_BSZ=False SAVE_FREQ=-1 TEST_FREQ=-1 TOP_P=0.95
 extra=(trainer.resume_mode=disable)
 if [[ -n ${PAIR_ID:-} ]]; then
     export NNODES=2 GEN_TP=${INFER_TP:?} TOTAL_TRAINING_STEPS=100
+    export TRAIN_PROMPT_BSZ=32
     export SAVE_FREQ=5 TEST_FREQ=20
     export CKPTS_DIR="/shared_nfs/chushi/ps-run/ab100/$PAIR_ID/$MODE/ckpts"
     export EXP_NAME="${MODE}_${PAIR_ID}_$(date +%s)"
     val_before=True
-    if [[ -e $CKPTS_verl-uni-agent/examples/prefix_sampling/smol27/latest_checkpointed_iteration.txt ]]; then
-        last=$(cat "$CKPTS_verl-uni-agent/examples/prefix_sampling/smol27/latest_checkpointed_iteration.txt")
-        [[ $last =~ ^[0-9]+$ && $last -lt 100 && -s $CKPTS_verl-uni-agent/examples/prefix_sampling/smol27/global_step_$last/data.pt ]] || exit 1
+    if [[ -e $CKPTS_DIR/latest_checkpointed_iteration.txt ]]; then
+        last=$(cat "$CKPTS_DIR/latest_checkpointed_iteration.txt")
+        [[ $last =~ ^[0-9]+$ && $last -lt 100 && -s $CKPTS_DIR/global_step_$last/data.pt ]] || exit 1
         val_before=False
     elif [[ -d $CKPTS_DIR ]] && [[ -n $(ls -A "$CKPTS_DIR") ]]; then
         echo "Checkpoint directory has no latest pointer. Inspect it before restarting." >&2
