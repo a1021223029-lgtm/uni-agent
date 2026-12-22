@@ -280,6 +280,16 @@ class _GatewayActor:
         if agent_context is not None:
             internal["agent_context"] = agent_context
         outcome = await session.run_generation(internal, self._policy_clients[policy_name])
+        if outcome.exhausted_context_limit is not None:
+            # LiteLLM recognizes this wording as ContextWindowExceededError. An empty
+            # successful reply makes Mini-SWE append feedback and retry indefinitely.
+            body = openai_error_body(
+                400,
+                f"This model's maximum context length is {outcome.exhausted_context_limit} tokens. "
+                "Please reduce the length of the messages.",
+            )
+            body["error"]["code"] = "context_length_exceeded"
+            return JSONResponse(body, status_code=400)
         model = str(payload.get("model") or "unknown")
         if payload.get("stream") is True:
             return openai_stream_response(outcome, model=model)

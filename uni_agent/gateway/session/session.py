@@ -197,12 +197,14 @@ class GenerationOutcome:
         finish_reason: Finish reason returned to the actor for serialization.
         prompt_tokens: Number of context tokens sent to the backend.
         completion_tokens: Number of generated response tokens.
+        exhausted_context_limit: Token limit when the request left no room to start generation.
     """
 
     assistant_msg: dict[str, Any]
     finish_reason: str
     prompt_tokens: int
     completion_tokens: int
+    exhausted_context_limit: int | None = None
 
 
 def _merge_routed_experts(previous: Any | None, latest: Any) -> Any:
@@ -344,6 +346,7 @@ class GatewaySession:
                             finish_reason="length",
                             prompt_tokens=len(encoded.context_ids),
                             completion_tokens=0,
+                            exhausted_context_limit=self._trajectory_capacity,
                         )
                     if encoded.chain_id is not None:
                         self.reserved_chain_ids.add(encoded.chain_id)

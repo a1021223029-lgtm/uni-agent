@@ -183,7 +183,9 @@ async def test_gateway_actor_max_tokens_clamped_to_remaining_trajectory_capacity
 @pytest.mark.cpu
 @pytest.mark.level0
 @pytest.mark.asyncio
-async def test_gateway_actor_exhausted_trajectory_closes_without_backend_call():
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("use_tree", [False, True])
+async def test_gateway_actor_exhausted_trajectory_closes_without_backend_call(stream, use_tree):
     from uni_agent.gateway.config import GatewayActorConfig
     from uni_agent.gateway.gateway import _GatewayActor
 
@@ -195,24 +197,30 @@ async def test_gateway_actor_exhausted_trajectory_closes_without_backend_call():
             tokenizer=FakeTokenizer(),
             prompt_length=prompt_length,
             response_length=60,
+            use_tree_trajectory_manager=use_tree,
         ),
         backend,
     )
     await actor.start()
     try:
         await actor.create_session("s1")
-        await actor._handle_openai_chat_completions("s1", {"messages": first_messages})
+        first = await actor._handle_openai_chat_completions("s1", {"messages": first_messages})
+        assert first.status_code == 200
+        assert json.loads(first.body)["choices"][0]["message"]["content"] == "A" * 60
 
         response = await actor._handle_openai_chat_completions(
             "s1",
             {
                 "messages": [*first_messages, {"role": "assistant", "content": "A" * 60}],
                 "max_tokens": 200,
+                "stream": stream,
             },
         )
 
         body = json.loads(response.body)
-        assert body["choices"][0]["finish_reason"] == "length"
+        assert response.status_code == 400
+        assert body["error"]["code"] == "context_length_exceeded"
+        assert f"This model's maximum context length is {prompt_length + 60} tokens" in body["error"]["message"]
         assert len(backend.calls) == 1
         assert backend.steps == ["B"]
     finally:
@@ -251,8 +259,7 @@ async def test_gateway_actor_rejects_invalid_session_max_tokens_before_backend_c
 async def test_gateway_actor_continuation_budget_exhausted_materializes_length_stop():
     """When a continuation request exceeds the selected chain trajectory capacity,
     the gateway skips the backend call, closes that chain with
-    ``materialization_reason="max_trajectory_length"``, and returns an empty
-    assistant message with ``finish_reason="length"``."""
+    ``materialization_reason="max_trajectory_length"``, and reports a context error."""
     from uni_agent.gateway.config import GatewayActorConfig
     from uni_agent.gateway.gateway import _GatewayActor
 
@@ -283,9 +290,8 @@ async def test_gateway_actor_continuation_budget_exhausted_materializes_length_s
         response = await actor._handle_openai_chat_completions("s1", payload)
 
         body = json.loads(response.body)
-        assert body["choices"][0]["finish_reason"] == "length"
-        assert body["choices"][0]["message"] == {"role": "assistant", "content": ""}
-        assert body["usage"]["completion_tokens"] == 0
+        assert response.status_code == 400
+        assert body["error"]["code"] == "context_length_exceeded"
         assert backend.calls == []
         state = await actor.get_session_state("s1")
         assert state["active_chain_ids"] == []

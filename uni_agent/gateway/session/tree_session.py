@@ -382,6 +382,7 @@ class TreeGatewaySession(GatewaySession):
                 finish_reason=finish_reason,
                 prompt_tokens=prompt_tokens,
                 completion_tokens=completion_tokens,
+                exhausted_context_limit=self._trajectory_capacity if capacity_exhausted else None,
             )
         except BaseException as error:
             exc = error
