@@ -1,0 +1,22 @@
+--- a/verl/workers/engine_workers.py
++++ b/verl/workers/engine_workers.py
+@@ -437,4 +437,5 @@
+     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="train"), blocking=False)
+     def infer_batch(self, data: TensorDict) -> TensorDict:
++        maybe_fix_3d_position_ids(data)
+         # add mfu calculator
+         global_token_num = tu.get(data, key="global_token_num")
+--- a/verl/utils/tensordict_utils.py
++++ b/verl/utils/tensordict_utils.py
+@@ -927,3 +927,10 @@
+     # This is likely a bug in tensordict. As a workaround, we manually set _ragged_index.
+     if "position_ids" in data.keys() and data["position_ids"].dim() == 3 and data["position_ids"].is_nested:
+-        data["position_ids"]._ragged_idx = 2
++        pos = data["position_ids"]
++        vals = pos.values()
++        print("toy_mrope", tuple(vals.shape), pos.offsets().tolist(), pos._ragged_idx, flush=True)
++        # Equal-length samples may be packed on the channel axis [B*4, T].
++        if vals.shape[0] == 4 * len(data) and pos.offsets()[-1].item() == vals.shape[0]:
++            data["position_ids"] = nested_tensor_from_tensor_list(list(vals.split(4, dim=0)), ragged_idx=2)
++        else:
++            pos._ragged_idx = 2
