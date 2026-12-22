@@ -21,7 +21,7 @@ if (( $# > 1 )); then
     shared=$base/$arm/attempt-$attempt
     mkdir -p "$shared"
     if [[ $arm == prefix ]]; then
-        test -s "$base/baseline/complete" || { echo "Baseline has not finished 100 steps"; exit 1; }
+        test -s "$base/baseline/complete" || { echo "Baseline has not finished 50 steps"; exit 1; }
     fi
     test ! -e "$base/$arm/complete"
     R=$shared/$role
@@ -122,7 +122,7 @@ if [[ $role == head ]]; then
     "${inside[@]}" bash "$here/run.sh" "$arm" > "$R/$arm.run" 2>&1
     log="$R/$(cat "$R/$arm.jobid").log"
     grep -q succeeded "$R/$arm.run"
-    grep -q 'step:100 - ' "$log"
+    grep -q 'step:50 - ' "$log"
     date -u >> "$R/times"
     cp "$R/revision" "$base/$arm/complete"
     exit 0
