@@ -86,7 +86,9 @@ inside=(apptainer exec --cleanenv --bind "$W:$W" --bind "$W/tmp:/tmp"
     --env "GLOO_SOCKET_IFNAME=$netdev" --env "NCCL_SOCKET_IFNAME=$netdev" --env "TP_SOCKET_IFNAME=$netdev"
     # ionic RoCE GID index 1 (not link-local index 0) for NCCL across nodes
     --env "NCCL_IB_HCA=ionic_0,ionic_1,ionic_2,ionic_3,ionic_4,ionic_5,ionic_6,ionic_7"
-    --env "NCCL_IB_GID_INDEX=1")
+    --env "NCCL_IB_GID_INDEX=1"
+    # force same-index RoCE rail pairing across nodes
+    --env "NCCL_CROSS_NIC=0")
 if [[ $role != pilot ]]; then inside+=(--env "PAIR_ID=$pair" --env "INFER_TP=$tp"); fi
 inside+=(image)
 "$W/svc/bin/python" -u "$here/service.py" > "$R/service.log" 2>&1 &
