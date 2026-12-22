@@ -75,12 +75,15 @@ uv venv --python "$py" "$W/svc"
 uv pip install --python "$W/svc/bin/python" aiohttp==3.14.5
 docker pull "$(sed -n 's/^IMG = "\(.*\)"$/\1/p' "$here/service.py")" > "$R/pull.log"
 export APPTAINER_TMPDIR=$D APPTAINER_CACHEDIR=$D/cache
+netdev=$(ip -o -4 route show default | awk '{print $5; exit}')
+[[ -n "$netdev" ]] || { echo "Cannot determine default network interface" >&2; exit 1; }
 apptainer build --sandbox image docker://verlai/verl:rocm7.14_torch2.12_release_1112 > "$R/build.log" 2>&1
 
 inside=(apptainer exec --cleanenv --bind "$W:$W" --bind "$W/tmp:/tmp"
     --bind /shared_nfs/chushi/ps-run:/shared_nfs/chushi/ps-run --bind "$R:$R"
     --env "SPUR_JOB_ID=$job" --env "W=$W" --env "R=$R"
-    --env "PYTHONPATH=$W/repo:$W/repo/verl" --pwd "$W/repo")
+    --env "PYTHONPATH=$W/repo:$W/repo/verl" --pwd "$W/repo"
+    --env "GLOO_SOCKET_IFNAME=$netdev" --env "NCCL_SOCKET_IFNAME=$netdev" --env "TP_SOCKET_IFNAME=$netdev")
 if [[ $role != pilot ]]; then inside+=(--env "PAIR_ID=$pair" --env "INFER_TP=$tp"); fi
 inside+=(image)
 "$W/svc/bin/python" -u "$here/service.py" > "$R/service.log" 2>&1 &
