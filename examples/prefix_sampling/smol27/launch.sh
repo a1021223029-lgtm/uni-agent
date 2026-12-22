@@ -83,7 +83,10 @@ inside=(apptainer exec --cleanenv --bind "$W:$W" --bind "$W/tmp:/tmp"
     --bind /shared_nfs/chushi/ps-run:/shared_nfs/chushi/ps-run --bind "$R:$R"
     --env "SPUR_JOB_ID=$job" --env "W=$W" --env "R=$R"
     --env "PYTHONPATH=$W/repo:$W/repo/verl" --pwd "$W/repo"
-    --env "GLOO_SOCKET_IFNAME=$netdev" --env "NCCL_SOCKET_IFNAME=$netdev" --env "TP_SOCKET_IFNAME=$netdev")
+    --env "GLOO_SOCKET_IFNAME=$netdev" --env "NCCL_SOCKET_IFNAME=$netdev" --env "TP_SOCKET_IFNAME=$netdev"
+    # ionic RoCE GID index 1 (not link-local index 0) for NCCL across nodes
+    --env "NCCL_IB_HCA=ionic_0,ionic_1,ionic_2,ionic_3,ionic_4,ionic_5,ionic_6,ionic_7"
+    --env "NCCL_IB_GID_INDEX=1")
 if [[ $role != pilot ]]; then inside+=(--env "PAIR_ID=$pair" --env "INFER_TP=$tp"); fi
 inside+=(image)
 "$W/svc/bin/python" -u "$here/service.py" > "$R/service.log" 2>&1 &
