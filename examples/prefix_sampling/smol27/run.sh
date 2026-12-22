@@ -53,7 +53,8 @@ if [[ -n ${PAIR_ID:-} ]]; then
     export SAVE_FREQ=5 TEST_FREQ=5
     export CKPTS_DIR="/shared_nfs/chushi/ps-run/ab100/$PAIR_ID/$MODE/ckpts"
     export EXP_NAME="${MODE}_${PAIR_ID}_$(date +%s)"
-    val_before=True
+    # Skip initial validation on fresh start (baseline step0 already covered by eval0 / attempt-02).
+    val_before=False
     if [[ -e $CKPTS_DIR/latest_checkpointed_iteration.txt ]]; then
         last=$(cat "$CKPTS_DIR/latest_checkpointed_iteration.txt")
         [[ $last =~ ^[0-9]+$ && $last -lt 50 && -s $CKPTS_DIR/global_step_$last/data.pt ]] || exit 1
