@@ -6,23 +6,26 @@ source /opt/venv/bin/activate
 export PYTHONPATH="$PWD:$PWD/verl"
 export RAY_AUTH_MODE=token RAY_AUTH_TOKEN_PATH=/home/chushi/.ray/auth_token
 export RAY_USAGE_STATS_ENABLED=0 RAY_DEDUP_LOGS=0 RAY_DASHBOARD_ADDRESS=http://127.0.0.1:8275
-export RAY_TMPDIR=/tmp/ray-sm5 WANDB_MODE=disabled PYTHONUNBUFFERED=1 HYDRA_FULL_ERROR=1
+export RAY_TMPDIR=/tmp/ray-sm5 WANDB_MODE=${WANDB_MODE:-offline} WANDB_DIR=${WANDB_DIR:-$R/wandb} PYTHONUNBUFFERED=1 HYDRA_FULL_ERROR=1
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 ulimit -n 524288 || ulimit -n "$(ulimit -Hn)"
+mkdir -p "$WANDB_DIR"
 
 case "$1" in
     wait_cluster)
         python - <<'PY'
+import os
 import time
 import ray
 ray.init(address="auto")
+expected = [8] if os.environ.get("SOLO_RUN") == "1" else [8, 8]
 for _ in range(360):
     gpus = [n["Resources"].get("GPU", 0) for n in ray.nodes() if n["Alive"]]
-    if sorted(gpus) == [8, 8]:
+    if sorted(gpus) == expected:
         break
     time.sleep(5)
 else:
-    raise SystemExit(f"Expected two nodes with 8 GPUs each, got {gpus}")
+    raise SystemExit(f"Expected nodes with GPUs {expected}, got {gpus}")
 PY
         exit 0 ;;
     worker) exec ray start --address="${HEAD_IP:?}:6395" --num-gpus=8 --disable-usage-stats --block ;;
@@ -48,7 +51,9 @@ export MAX_PROMPT_LENGTH=8192 MAX_RESPONSE_LENGTH=24576 MAX_NUM_BATCHED_TOKENS=8
 export USE_DYNAMIC_BSZ=False SAVE_FREQ=-1 TEST_FREQ=-1 TOP_P=0.95
 extra=(trainer.resume_mode=disable)
 if [[ -n ${PAIR_ID:-} ]]; then
-    export NNODES=2 GEN_TP=${INFER_TP:?} TOTAL_TRAINING_STEPS=50
+    export NNODES=2
+    if [[ -n ${SOLO_RUN:-} ]]; then export NNODES=1; fi
+    export GEN_TP=${INFER_TP:?} TOTAL_TRAINING_STEPS=50
     export TRAIN_PROMPT_BSZ=32
     export SAVE_FREQ=5 TEST_FREQ=5
     export CKPTS_DIR="/shared_nfs/chushi/ps-run/ab100/$PAIR_ID/$MODE/ckpts"
@@ -75,7 +80,7 @@ bash examples/quickstart/training/train_qwen3p8_27b.sh \
  ++actor_rollout_ref.rollout.custom.agent_framework.agent_runners.task.trajectory_selection=all \
  ++actor_rollout_ref.rollout.engine_kwargs.vllm.disable_custom_all_reduce=true \
  ++data.apply_chat_template_kwargs.enable_thinking=False \
- "${extra[@]}" "trainer.logger=['console']" "$@" >"$R/$EXP_NAME.submit" 2>&1
+ "${extra[@]}" "trainer.logger=['console','wandb']" "$@" >"$R/$EXP_NAME.submit" 2>&1
 job=$(grep "submitted successfully" "$R/$EXP_NAME.submit" | grep -oE 'raysubmit_[a-zA-Z0-9]+' | head -1)
 echo "$job" >"$R/$MODE.jobid"
 test -n "$job"

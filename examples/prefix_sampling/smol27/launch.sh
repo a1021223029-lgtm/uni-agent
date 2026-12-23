@@ -15,12 +15,12 @@ if (( $# > 1 )); then
     # Both nodes use the same attempt ID and node-local W. R holds per-node logs.
     [[ $# == 6 ]] || { echo "Expected JOB ROLE PAIR_ID ATTEMPT MODE INFER_TP" >&2; exit 2; }
     role=$2; pair=$3; attempt=$4; arm=$5; tp=$6
-    [[ $role =~ ^(head|worker)$ && $pair =~ ^[A-Za-z0-9_-]+$ && $attempt =~ ^[0-9]+$ ]]
+    [[ $role =~ ^(head|worker|solo)$ && $pair =~ ^[A-Za-z0-9_-]+$ && $attempt =~ ^[0-9]+$ ]]
     [[ $arm =~ ^(baseline|prefix)$ && $tp =~ ^(2|4|8)$ ]]
     base=/shared_nfs/chushi/ps-run/ab100/$pair
     shared=$base/$arm/attempt-$attempt
     mkdir -p "$shared"
-    if [[ $arm == prefix ]]; then
+    if [[ $arm == prefix && $role != solo ]]; then
         test -s "$base/baseline/complete" || { echo "Baseline has not finished 50 steps"; exit 1; }
     fi
     test ! -e "$base/$arm/complete"
@@ -36,6 +36,7 @@ test -r "$source_train"
 test "$(git -C "$root/verl" rev-parse HEAD)" = 769b3e600203af5257caad7b7cdb4588b75e4e2e
 # Refuse reuse of previous runs and their log files.
 mkdir "$R"
+mkdir -p "$R/wandb"
 mkdir "$D"
 mkdir -p "$W"/{repo/verl,sock,tools,tmp} "$D/harness"
 cd "$D"
@@ -90,6 +91,11 @@ inside=(apptainer exec --cleanenv --bind "$W:$W" --bind "$W/tmp:/tmp"
     # force same-index RoCE rail pairing across nodes
     --env "NCCL_CROSS_NIC=0")
 if [[ $role != pilot ]]; then inside+=(--env "PAIR_ID=$pair" --env "INFER_TP=$tp"); fi
+if [[ $role == solo ]]; then
+    inside+=(--env "SOLO_RUN=1" --env "ENABLE_MTP=True"
+        --env "VLLM_ROCM_USE_AITER=1"
+        --env "WANDB_MODE=${WANDB_MODE:-offline}" --env "WANDB_DIR=$R/wandb")
+fi
 inside+=(image)
 "$W/svc/bin/python" -u "$here/service.py" > "$R/service.log" 2>&1 &
 svc=$!
@@ -109,7 +115,7 @@ if [[ $role != pilot ]]; then
         while [[ ! -e $shared/stop ]]; do kill -0 "$worker" "$svc"; sleep 15; done
         exit 0
     fi
-    if [[ $arm == prefix ]]; then cmp "$base/baseline/complete" "$R/revision"; fi
+    if [[ $role == head && $arm == prefix ]]; then cmp "$base/baseline/complete" "$R/revision"; fi
 fi
 "${inside[@]}" bash "$here/run.sh" head > "$R/head.log" 2>&1 &
 head_pid=$!
@@ -121,7 +127,7 @@ for attempt in {1..120}; do
 done
 test -S "$W/episode.sock"
 grep -q 'Ray runtime started' "$R/head.log"
-if [[ $role == head ]]; then
+if [[ $role == head || $role == solo ]]; then
     trap 'touch "$shared/stop"; kill "$head_pid" "$svc" 2>/dev/null || true' EXIT
     "${inside[@]}" /opt/venv/bin/python -c 'import ray; print(ray.util.get_node_ip_address())' > "$R/address.tmp"
     mv "$R/address.tmp" "$R/address"
