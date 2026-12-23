@@ -94,6 +94,7 @@ if [[ $role != pilot ]]; then inside+=(--env "PAIR_ID=$pair" --env "INFER_TP=$tp
 if [[ $role == solo ]]; then
     inside+=(--env "SOLO_RUN=1" --env "ENABLE_MTP=True"
         --env "VLLM_ROCM_USE_AITER=1"
+        --env "PS_CACHE_ROOT=$W/compile-cache/gfx950-rocm714-torch212-1112"
         --env "WANDB_MODE=${WANDB_MODE:-offline}" --env "WANDB_DIR=$R/wandb")
 fi
 inside+=(image)
