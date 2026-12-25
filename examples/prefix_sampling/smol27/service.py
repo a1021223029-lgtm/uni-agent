@@ -12,8 +12,22 @@ from aiohttp import web
 
 launch = asyncio.Semaphore(10)
 W = Path(os.environ["W"])
-ROOT = Path("/shared_nfs/chushi/ps-run/data/smol27-v1")
+ROOT = Path(os.environ.get("SMOL_ROOT", "/shared_nfs/chushi/ps-run/data/smol27-v1")).resolve()
+AGENT_TIMEOUT = int(os.environ.get("SMOL_AGENT_TIMEOUT", "4000"))
+if AGENT_TIMEOUT <= 0:
+    raise ValueError("SMOL_AGENT_TIMEOUT must be positive")
 IMG = "savatar101/env-data-agent-train@sha256:7b3f7e22780b431ce0d43717dcef6875cde84baeee824cc87e968374d62d3470"
+DOCKER_USER = []
+AGENT_USER = []
+if os.environ.get("SMOL_RUN_AS_HOST") == "1":
+    DOCKER_USER = ["--user", f"{os.getuid()}:{os.getgid()}"]
+    AGENT_USER = [
+        *DOCKER_USER,
+        "--tmpfs",
+        f"/workdir:rw,uid={os.getuid()},gid={os.getgid()},mode=0755",
+        "-e",
+        "HOME=/tmp",
+    ]
 SAFE = [
     "--network",
     "none",
@@ -67,6 +81,7 @@ async def grade(task, cfg, answer):
         "--rm",
         "-i",
         *SAFE,
+        *DOCKER_USER,
         *env,
         "-v",
         str(task / "tests") + ":/tests:ro",
@@ -94,9 +109,21 @@ async def run(*, session, raw_prompt, tools_kwargs, model_name, **kw):
     path.chmod(0o755)
     begin = time.monotonic()
     calls = 0
+    inference_error = False
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=4000)) as client:
 
         async def forward(req):
+            nonlocal inference_error
+            try:
+                response = await proxy(req)
+            except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
+                inference_error = True
+                raise
+            if response.status != 200:
+                inference_error = True
+            return response
+
+        async def proxy(req):
             nonlocal calls
             x = await req.json()
             x["model"] = model_name
@@ -123,6 +150,7 @@ async def run(*, session, raw_prompt, tools_kwargs, model_name, **kw):
                     "--rm",
                     "-d",
                     *SAFE,
+                    *AGENT_USER,
                     "--name",
                     cid,
                     "-v",
@@ -137,14 +165,33 @@ async def run(*, session, raw_prompt, tools_kwargs, model_name, **kw):
                     "sleep",
                     "4500",
                 )
-            data = await dock(
-                "exec", "-i", cid, "python3", "/tools/bridge.py", data=raw_prompt[0]["content"].encode(), timeout=4000
-            )
-            meta = json.loads(data.decode().strip().splitlines()[-1])
-            if meta.get("exit_status") != "Submitted" or not calls:
-                raise RuntimeError((meta.get("exit_status"), str(meta.get("submission"))[:152]))
-            answer = await dock("exec", cid, "head", "-c", "65536", "/workdir/answer.txt", check=False)
-            r = await grade(task, cfg, answer)
+            try:
+                data = await dock(
+                    "exec",
+                    "-i",
+                    cid,
+                    "python3",
+                    "/tools/bridge.py",
+                    data=raw_prompt[0]["content"].encode(),
+                    timeout=AGENT_TIMEOUT,
+                )
+            except asyncio.TimeoutError:
+                if "SMOL_AGENT_TIMEOUT" not in os.environ:
+                    raise
+                # Keep completed turns only for an actual agent deadline.
+                if not calls or inference_error:
+                    raise
+                state = await dock("inspect", "--format", "{{.State.Running}} {{.State.OOMKilled}}", cid)
+                if state.strip() != b"true false":
+                    raise
+                print("SM5_TIMEOUT", task.name, calls, session.session_id[-6:], flush=True)
+                r = 0.0
+            else:
+                meta = json.loads(data.decode().strip().splitlines()[-1])
+                if meta.get("exit_status") != "Submitted" or not calls:
+                    raise RuntimeError((meta.get("exit_status"), str(meta.get("submission"))[:152]))
+                answer = await dock("exec", cid, "head", "-c", "65536", "/workdir/answer.txt", check=False)
+                r = await grade(task, cfg, answer)
             print(
                 "SM5_RESULT",
                 task.name,

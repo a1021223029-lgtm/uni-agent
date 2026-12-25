@@ -1,0 +1,133 @@
+# Qwen3-Coder-30B-A3B-Instruct 在 SmolDataEnvs Hard 上的 Prefix Sampling
+
+这个目录复现单机 8 × MI355X 的 Mini-SWE 对照。每个实验独占一台作业节点。Baseline 与 Prefix 可在两台机器同时运行。共用数据顺序、GRPO 配置和超时规则。正式实验默认从原始模型训练 100 步，每 5 步验证和保存。
+
+## 1. 已有 Crusoe 共享数据，直接开始
+
+在登录节点只进入已分配的作业。把 123456 换成自己的空闲作业号。不要在已经有训练运行的节点重复启动。
+
+```bash
+spur exec 123456 bash -l
+```
+
+如果集群交互入口不同，用平时进入作业节点的方式即可。**以下操作均在作业节点内执行**。先核对主机名、作业号与 GPU 占用，确认有 8 张空闲卡。为每个作业单独建一个 tmux 服务，掉线后可重新连接。tmux 无法延长作业时限。
+
+```bash
+hostname -s
+echo "${SPUR_JOB_ID:-$SLURM_JOB_ID}"
+rocm-smi --showuse --showmemuse
+tmux -L smol30 new -s train
+```
+
+在 tmux 内执行。第一次 clone 即可，第二台若共享 HOME，直接进入同一份干净 checkout。
+
+```bash
+cd "$HOME"
+git clone --recurse-submodules -b codex/smol30-prefix-rl \
+  https://github.com/a1021223029-lgtm/uni-agent.git uni-agent-smol30
+cd "$HOME/uni-agent-smol30/examples/prefix_sampling/smol30"
+git -C "$HOME/uni-agent-smol30" submodule status --recursive
+source ./config.sh
+printf '%s\n' "$JOB" "$B" "$D" "$SMOL_ROOT" "$MODEL_SRC" "$SIF"
+command -v docker apptainer uv flock
+ls "$SIF" "$MODEL_SRC/config.json" "$SMOL_ROOT/ready/train_hard.parquet"
+test -s "$HOME/.ray/auth_token" || echo "Missing Ray token"
+```
+
+已有 checkout 却没有子模块时，在仓库根目录执行 `git submodule update --init --recursive`。预期 verl 为 `769b3e60`。脚本从 Git HEAD 导出代码，修改后需先提交。模型、SIF、训练数据、凭据均不随 Git 分发。Ray 使用当前用户的私有 token 文件，缺少时按集群的 Ray 配置准备，不要提交凭据。
+
+**在当前节点选一个命令执行**。建议首次在空闲节点先跑 pilot。要直接训练就选择 baseline 或 prefix。准备过程会自动生成 parquet、复制模型和镜像、准备 Docker 与 Mini-SWE 环境并执行冒烟检查。首次需要访问 Python 包源和 Docker 仓库。
+
+```bash
+bash run.sh pilot      # 初始验证 + 64 组 Prefix 采样，不更新权重
+```
+
+```bash
+bash run.sh baseline   # 正式对照组
+```
+
+```bash
+bash run.sh prefix     # 正式实验组
+```
+
+按 Ctrl+B 再按 D 离开。重新进入同一作业节点后用 `tmux -L smol30 attach -t train`。不需要在登录节点保留长期 srun 客户端。pilot 结束后先确认 Ray 已退出、GPU 空闲，再启动正式任务。不要把 pilot 当作正式训练恢复点。
+
+## 2. 哪些参数要改
+
+在作业节点的 tmux 内、source 和启动前 export。默认值见 [config.sh](config.sh)。以下为当前共享环境示例，换集群时按实际情况设置。
+
+```bash
+export SMOL_ROOT=/shared_nfs/chushi/ps-run/data/smol27-v1
+export MODEL_SRC=/shared_nfs/yuhan/models/Qwen3-Coder-30B-A3B-Instruct
+export SIF=/shared_nfs/chushi/ps-run/smol27-cache-v1/gfx950-rocm714-torch212-1112/verl.sif
+export LOCAL_ROOT=/mnt/m2m_nobackup
+export SMOL_AGENT_TIMEOUT=900
+source ./config.sh
+```
+
+- `SIF` 是当前 1112 ROCm 训练镜像，需有 /opt/venv/bin/python、PyTorch、Ray、Megatron 和 vLLM。模型目录按当前 16 个 safetensors 分片检查。Docker sandbox 镜像按 digest 固定在 [stage.sh](stage.sh) 和 [service.py](../smol27/service.py)。
+- 默认 `RUN_TAG=smol30-<作业号>`，日志放在 `$HOME/ps-run/$RUN_TAG`，本地模型、代码和编译缓存放在 `$LOCAL_ROOT/$USER-$RUN_TAG`。换版本、模型、数据或首次准备失败时，先换一个新的 RUN_TAG 再 source。不要覆盖正在使用的目录。脚本使用 Unix socket，保持本地路径简短。
+- [go.sh](go.sh) 调用 [train_qwen3_moe.sh](../../quickstart/training/train_qwen3_moe.sh)。运行模式是 colocate_async，训练 TP2 / PP1 / CP1 / EP4 / ETP1，推理 TP2，并发 128。上下文 8192 + 24576。该 [Qwen Coder](https://huggingface.co/Qwen/Qwen3-Coder-30B-A3B-Instruct) 只支持 non-thinking，保留 enable_thinking=False 以匹配实跑参数。
+- 64 prompts × 8 条首采，PPO mini batch 64，micro batch 1，GRPO 不除组内标准差。两边均过滤全对和全错组，不补采。有效样本不足时由 verl 补 loss mask 为零的占位行。整批无有效组会报错。
+- [Prefix 采样](../../../uni_agent/prefix_sampling.py) 从少数类轨迹选前缀。8 条里成功数 k 为 1 或 7 时替换多数类 3 条，2 或 6 时替换 2 条。直接替换，不为追求 4/8 重试。前缀额外采样要计入成本，固定首采数量不保证总计算量相同。
+- agent 达到 900 秒且已有成功调用、未发现推理故障、容器仍正常运行时保留轨迹并给 0 分。它会参与组内均值。基础设施异常走失败路径。两组都用 Mini-SWE 和同一个 [Docker runner](../smol27/service.py)。pilot 的提前退出只修改节点本地 verl 副本，受 PS30_ROLLOUT_ONLY 控制。
+
+## 3. 看进度、结果与故障
+
+从本目录执行，按需替换作业号或目录。下面每 900 秒读取两组日志一次，Ctrl+C 只退出查看。
+
+```bash
+watch -n 900 bash status.sh "$HOME/ps-run/smol30-123456" "$HOME/ps-run/smol30-123457"
+```
+
+单次训练定位如下。若重新登录，先在作业节点的本目录恢复相同环境变量并 source config.sh。
+
+```bash
+mode=prefix   # baseline / prefix / pilot
+R=$(cat "$B/$mode.latest")
+cat "$R/jobid"
+tail -f "$R/job.log"
+# 退出 tail 后
+grep -E 'prefix_sampling submission_step=|step:[0-9]+ - ' "$R/job.log" | tail -5
+cat "$R/status.log"
+```
+
+| 文件 | 用途 |
+|---|---|
+| launch.log、smoke.log、head.log、submit.log | 启动、sandbox 冒烟、Ray 和 Hydra 提交排错 |
+| job.log | 检查 prefix_sampling 开关、ppo_mini_batch_size、norm_adv_by_std_in_grpo、step、reward、验证、耗时 |
+| service.log | SM5_RESULT、SM5_TIMEOUT、SM5_ERROR，包含冒烟、训练、重采样和验证，不能直接当验证分母 |
+| `$CKPT_BASE/<运行目录名>/ckpts` | 每 5 步保存，最多保留最近 2 个 actor checkpoint。resume_mode=disable，重启会从头训练 |
+
+正式任务检查 Ray succeeded、step 100、最终验证和 checkpoint。验证为 Hard 54 题 × 3，报告实际通过条数、有效分母和缺失。对照要同时记录首采、rerollout_sessions、replaced_sessions、有效训练行数、rollout 时间与端到端时间。WandB 默认关闭。
+
+仅对单批 pilot，可用下面命令输出 k 分布和逐题 CSV。多步训练题目会重复，不能用此脚本按题名合并。若回放无效，实际替换数以 job.log 为准。
+
+```bash
+(cd "$B" && python3 "$here30/summary.py" && python3 "$here30/groups.py")
+```
+
+意外中断后先确认训练已停，再运行 `python3 cleanup.py` 查看挂载当前 W/tools 的 sandbox 数量。确需停止这些残留容器时才加 `--stop`。不要对共享节点做全局 Docker 清理。
+
+## 4. 没有现成数据时从头构建
+
+在作业节点上使用新目录，需要访问 Hugging Face 及公开 bucket。已有完整共享数据时跳过。两个作业可以复用同一份完成的数据，避免同时写入。已准备的本地输入按 `inputs/<BUCKET_PREFIX>/input/` 存放。
+
+```bash
+cd "$HOME/uni-agent-smol30/examples/prefix_sampling/smol30"
+export SMOL_ROOT="/shared_nfs/$USER/ps-run/data/smol30-new"
+source ./config.sh
+mkdir -p "$B"
+uv run --no-project --python 3.12 --with pyarrow python build.py --clone
+(
+  cd "$B" || exit 1
+  set -e
+  uv run --no-project --python 3.12 --with pyarrow python "$here30/prep.py"
+  uv run --no-project --python 3.12 --with pyarrow python "$here30/inspect_sets.py"
+  uv run --no-project --python 3.12 --with huggingface_hub python "$here30/fetch_inputs.py"
+)
+```
+
+[build.py](build.py) 固定 FineEnvs 的 [Harbor train](https://huggingface.co/datasets/FineEnvs/SmolDataEnvs-harbor-train)、[eval](https://huggingface.co/datasets/FineEnvs/SmolDataEnvs-harbor-eval)、[test](https://huggingface.co/datasets/FineEnvs/SmolDataEnvs-harbor-test) 版本。已存在 raw 三个 checkout 时去掉 --clone。按任务 ID、notebook、规范化问题及指令去重，5000 道训练题剩 4925 道，取 716 道 Hard。数据源本身仍可能重叠。审计见 ready/audit.json。
+
+[prep.py](prep.py) 用 seed 42 在已有 Hard 顺序上打乱并循环到 6400 个题位，672 题出现 9 次，44 题出现 8 次。验证只取官方 eval 的 54 道 Hard。train.parquet 用于 pilot，full.parquet 用于正式训练。输入来自 171 个 bucket 前缀。换根目录要重建 parquet，因为任务路径是绝对路径。
