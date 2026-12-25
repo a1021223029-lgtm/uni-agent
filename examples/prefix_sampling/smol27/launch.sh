@@ -45,8 +45,8 @@ git -C "$root" -c core.autocrlf=false archive HEAD | tar -xf - -C "$W/repo"
 git -C "$root/verl" -c core.autocrlf=false archive HEAD | tar -xf - -C "$W/repo/verl"
 here="$W/repo/$rel"
 (cd "$W/repo/verl" && git -c core.autocrlf=false apply --unidiff-zero "$here/verl-compat.patch")
-cp "$here/smolclient.py" "$W/repo/uni_agent/"
-cp "$here/bridge.py" "$W/tools/"
+cp "$here/../smoldataenvs/smolclient.py" "$W/repo/uni_agent/"
+cp "$here/../smoldataenvs/bridge.py" "$W/tools/"
 sed '/env_cfg\["timeout"\] = DEFAULT_ACTION_TIMEOUT/a\        env_cfg["cwd"] = "/workdir"' \
     "$W/repo/examples/mini_swe_agent/run_agent.py" > "$W/tools/run_agent.py"
 grep -Fq 'env_cfg["cwd"] = "/workdir"' "$W/tools/run_agent.py"
@@ -69,12 +69,12 @@ prefix=$(realpath "$(dirname "$py")/..")
 cp -a "$prefix" harness/mini
 test ! -L harness/mini
 ln -sfn python3.12 harness/mini/bin/python
-uv pip install --python "$py" --target "$D/packages" --link-mode copy -r "$here/mini-requirements.txt"
+uv pip install --python "$py" --target "$D/packages" --link-mode copy -r "$here/../smoldataenvs/mini-requirements.txt"
 cp -r packages/. harness/mini/lib/python3.12/site-packages/
 chmod -R a+rX harness/mini "$W/tools" "$W/inputs"
 uv venv --python "$py" "$W/svc"
 uv pip install --python "$W/svc/bin/python" aiohttp==3.14.5
-docker pull "$(sed -n 's/^IMG = "\(.*\)"$/\1/p' "$here/service.py")" > "$R/pull.log"
+docker pull "$(sed -n 's/^IMG = "\(.*\)"$/\1/p' "$here/../smoldataenvs/service.py")" > "$R/pull.log"
 export APPTAINER_TMPDIR=$D APPTAINER_CACHEDIR=$D/cache
 netdev=$(ip -o -4 route show default | awk '{print $5; exit}')
 [[ -n "$netdev" ]] || { echo "Cannot determine default network interface" >&2; exit 1; }
@@ -98,7 +98,7 @@ if [[ $role == solo ]]; then
         --env "WANDB_MODE=${WANDB_MODE:-offline}" --env "WANDB_DIR=$R/wandb")
 fi
 inside+=(image)
-"$W/svc/bin/python" -u "$here/service.py" > "$R/service.log" 2>&1 &
+"$W/svc/bin/python" -u "$here/../smoldataenvs/service.py" > "$R/service.log" 2>&1 &
 svc=$!
 if [[ $role != pilot ]]; then
     trap 'kill "$svc" 2>/dev/null || true' EXIT

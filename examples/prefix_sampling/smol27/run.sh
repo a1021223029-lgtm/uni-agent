@@ -30,14 +30,14 @@ PY
         exit 0 ;;
     worker) exec ray start --address="${HEAD_IP:?}:6395" --num-gpus=8 --disable-usage-stats --block ;;
     head) exec ray start --head --num-gpus=8 --port=6395 --dashboard-host=127.0.0.1 --dashboard-port=8275 --disable-usage-stats --block ;;
-    smoke) exec python "$HERE/smoke.py" ;;
+    smoke) exec python "$HERE/../smoldataenvs/smoke.py" ;;
     baseline) MODE=baseline; PREFIX=false ;;
     prefix) MODE=prefix; PREFIX=true ;;
     *) exit 2 ;;
 esac
 shift
 export TRAIN_PYTHON=/opt/venv/bin/python
-export RUNTIME_ENV="$HERE/runtime_env.yaml"
+export RUNTIME_ENV="$HERE/../smoldataenvs/runtime_env.yaml"
 export MODEL_PATH=/shared_nfs/chushi/ps-run/models/Qwen3.8-27B
 export RUNTIME_DIR=$R/runs
 # The generic launcher expects a task config. The inline smolclient runner ignores it.
@@ -70,7 +70,7 @@ if [[ -n ${PAIR_ID:-} ]]; then
     fi
     extra=(trainer.resume_mode=auto trainer.val_before_train="$val_before" trainer.max_actor_ckpt_to_keep=2)
 fi
-source "$HERE/cache.sh"
+source "$HERE/../smoldataenvs/cache.sh"
 test -S "$W/episode.sock"
 python -c "import socket; s=socket.socket(socket.AF_UNIX);s.settimeout(5);s.connect('$W/episode.sock');s.close()"
 bash examples/quickstart/training/train_qwen3p8_27b.sh \

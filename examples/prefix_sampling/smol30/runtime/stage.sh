@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-source "$(dirname "$0")/config.sh"
+source "$(dirname "$0")/../config.sh"
 mkdir -p "$B"
 [[ ! -e "$D" ]] || { echo "Existing $D: use a new RUN_TAG or reuse the staged copy." >&2; exit 1; }
 rev=$(git -C "$repo" rev-parse HEAD)
@@ -23,13 +23,17 @@ test "$(find "$W/model" -name '*.safetensors' | wc -l)" = 16
 cp "$SIF" image.sif
 apptainer exec --cleanenv image.sif test -x /opt/venv/bin/python
 cp -r "$SMOL_ROOT/inputs" "$W/inputs"
-docker pull savatar101/env-data-agent-train@sha256:7b3f7e22780b431ce0d43717dcef6875cde84baeee824cc87e968374d62d3470 >"$B/docker.log" 2>&1
 git -C "$repo" archive "$rev" | tar xf - -C "$W/repo"
 git -C "$repo/verl" archive "$vrev" | tar xf - -C "$W/repo/verl"
-here=$W/repo/examples/prefix_sampling/smol27
+here=$W/repo/examples/prefix_sampling/smoldataenvs
+# The runner owns the image digest. Pull exactly the image it will run.
+image=$(sed -n 's/^IMG = "\(.*\)"$/\1/p' "$here/service.py")
+[[ $image == *@sha256:* ]]
+docker pull "$image" >"$B/docker.log"
 cp "$here/smolclient.py" "$W/repo/uni_agent/"
 cp "$here/bridge.py" "$W/tools/"
 sed '/env_cfg\["timeout"\] = DEFAULT_ACTION_TIMEOUT/a\        env_cfg["cwd"] = "/workdir"' "$W/repo/examples/mini_swe_agent/run_agent.py" >"$W/tools/run_agent.py"
+grep -Fq 'env_cfg["cwd"] = "/workdir"' "$W/tools/run_agent.py"
 export UV_PYTHON_INSTALL_DIR=$D/python UV_PYTHON_BIN_DIR=$D/bin
 uv python install 3.12.16
 py=$(uv python find --managed-python 3.12.16)

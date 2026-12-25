@@ -60,11 +60,11 @@ nohup spur exec "$JOB" bash "$PWD/examples/prefix_sampling/smol27/launch.sh" "$J
 
 - 训练清单为 `/home/chushi/ps-run/ab455729/train.parquet`，含 112 行，脚本校验 SHA-256。原清单来自 `ready/train_hard.parquet` 前 112 行并核对数据已就绪。这次只用前 32 行。保持同一清单，不要直接换整份训练集。
 - 数据根目录为 `/shared_nfs/chushi/ps-run/data/smol27-v1`，需要 `raw/train/tasks`、`inputs/<BUCKET_PREFIX>/input`、`ready/eval.parquet`。清单内含集群绝对路径。扩充任务前需准备新题对应的输入、检查数据泄漏并调整清单校验。当前评分器只支持 train 目录。
-- 模型为 `/shared_nfs/chushi/ps-run/models/Qwen3.8-27B`。训练镜像为 `verlai/verl:rocm7.14_torch2.12_release_1112`。沙箱镜像由 [service.py](service.py) 中的摘要固定。
+- 模型为 `/shared_nfs/chushi/ps-run/models/Qwen3.8-27B`。训练镜像为 `verlai/verl:rocm7.14_torch2.12_release_1112`。沙箱镜像由 [service.py](../smoldataenvs/service.py) 中的摘要固定。
 - 节点临时目录为 `/mnt/m2m_nobackup/chushi-ab<JOB>`。脚本在副本里自动应用 [verl-compat.patch](verl-compat.patch)，修复 3D position IDs 的 ragged 维度，并把 Mini-SWE 的 cwd 设为 `/workdir`。这两个 verl 文件与实跑副本已校验一致。Python 使用独立目录，避免修改共享解释器。
 - [run.sh](run.sh) 调用原 `train_qwen3p8_27b.sh`。单机 colocate_async，训练 TP4、PP1、CP1，推理 TP2，并发 128，8 个 gateway。每步 16 × 8，上下文 8192 + 24576。未启用动态补采、保存 checkpoint、W&B 或定期验证。
-- [smolclient.py](smolclient.py) 由启动器复制进临时 uni_agent 包，以 inline_async 经 Unix socket 调用宿主机 [service.py](service.py)。每条轨迹独立启动无网络 Docker，通过 [bridge.py](bridge.py) 接入网关。Mini-SWE 2.2.8 和 LiteLLM 1.81.7，无人为轮数上限，4000 秒执行超时。仅 Submitted 可评分，读取 `/workdir/answer.txt` 后用独立容器评分。不要把 runner 换回默认 OpenYuanrong 配置。
-- [smoke.py](smoke.py) 在提交前模拟两次工具调用，检查输入读取、提交和评分。随后串行跑 baseline、prefix，各 2 步。旧实跑的脚本散落在多个目录，新入口会自动生成 Ray 缓存环境并传入两组作业。
+- [smolclient.py](../smoldataenvs/smolclient.py) 由启动器复制进临时 uni_agent 包，以 inline_async 经 Unix socket 调用宿主机 [service.py](../smoldataenvs/service.py)。每条轨迹独立启动无网络 Docker，通过 [bridge.py](../smoldataenvs/bridge.py) 接入网关。Mini-SWE 2.2.8 和 LiteLLM 1.81.7，无人为轮数上限，4000 秒执行超时。仅 Submitted 可评分，读取 `/workdir/answer.txt` 后用独立容器评分。不要把 runner 换回默认 OpenYuanrong 配置。
+- [smoke.py](../smoldataenvs/smoke.py) 在提交前模拟两次工具调用，检查输入读取、提交和评分。随后串行跑 baseline、prefix，各 2 步。旧实跑的脚本散落在多个目录，新入口会自动生成 Ray 缓存环境并传入两组作业。
 
 ## 看进度与接手重点
 

@@ -1,20 +1,28 @@
 #!/usr/bin/env bash
+# Host entry point. Only the pilot skips weight updates.
 set -euo pipefail
+select_mode() {
+    MODE=${1:-}
+    case "$MODE" in
+        baseline) PREFIX=False; VALIDATE=False; rollout_only=0; data=full ;;
+        prefix)   PREFIX=True;  VALIDATE=False; rollout_only=0; data=full ;;
+        pilot)    PREFIX=True;  VALIDATE=True;  rollout_only=1; data=train ;;
+        *) echo "Usage: bash run.sh {baseline|prefix|pilot} [Hydra overrides...]" >&2; exit 2 ;;
+    esac
+}
+
+# The CPU test sources only the mode selector.
+[[ ${BASH_SOURCE[0]} == "$0" ]] || return 0
+select_mode "$@"
+shift
 source "$(dirname "$0")/config.sh"
-case "${1:-}" in
-    pilot|baseline|prefix) ;;
-    *) echo 'Usage: bash run.sh pilot|baseline|prefix' >&2; exit 2 ;;
-esac
-if [[ ! -s "$HOME/.ray/auth_token" ]]; then
-    echo "Missing Ray token in ~/.ray/auth_token" >&2
-    exit 1
-fi
-mkdir -p "$B"
-cd "$B"
-exec 8>"$B/prepare.lock"
-flock -n 8 || { echo 'Another run owns this directory' >&2; exit 1; }
-if [[ ! -s "$D/staged" ]]; then
-    uv run --no-project --python 3.12 --with pyarrow python "$here30/prep.py"
-    bash "$here30/stage.sh"
-fi
-exec bash "$here30/start.sh" "$1"
+source "$here30/runtime/node.sh"
+
+# One job owns all eight GPUs, the sandbox socket and the local Ray ports.
+exec 9>"/tmp/ps30-$USER-$JOB.lock"
+flock -n 9 || { echo "Already running on job $JOB" >&2; exit 1; }
+prepare_node
+create_run
+start_sandbox
+run_container "$@"
+touch "$R/done"

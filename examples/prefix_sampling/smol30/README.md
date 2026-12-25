@@ -2,6 +2,25 @@
 
 这个目录复现单机 8 × MI355X 的 Mini-SWE 对照。每个实验独占一台作业节点。Baseline 与 Prefix 可在两台机器同时运行。共用数据顺序、GRPO 配置和超时规则。正式实验默认从原始模型训练 100 步，每 5 步验证和保存。
 
+## 从哪里读代码
+
+| 想做什么 | 入口 |
+|---|---|
+| 选 baseline、prefix 或 pilot | [run.sh](run.sh) 开头的模式表 |
+| 查看模型、数据、并行、GRPO、Prefix、验证参数 | [train.sh](train.sh) |
+| 换权重目录、SIF、数据根目录或超时 | [config.sh](config.sh) |
+| 检查数据、日志或残留容器 | [data/](data/) 和 [tools/](tools/) |
+
+训练主线是 `run.sh` → [容器内初始化 Ray](runtime/container.sh) → [train.sh](train.sh) → [原生 train_qwen3_moe.sh](../../quickstart/training/train_qwen3_moe.sh) → [uni_agent/train.py](../../../uni_agent/train.py) → verl。原生脚本保留训练默认值。`train.sh` 用 export 设置它已支持的参数，额外的 Hydra 参数按 sampling、training、rocm 分组，最后追加命令行参数。例如只跑两步可用 `bash run.sh prefix ++trainer.total_training_steps=2`。
+
+- **Baseline 与 Prefix** 都启用 `fixed_rollout_budget=True`，因此两组都会经过 [PrefixFramework](../../../uni_agent/prefix_framework.py) 和 [预算控制](../../../uni_agent/prefix_buffer.py)。只有 Prefix 开启重采样。pilot 额外开启初始验证，并在首次采样后退出。
+- **Mini-SWE 与 Docker** 的调用链是 [smolclient.py](../smoldataenvs/smolclient.py) → [service.py](../smoldataenvs/service.py) → Docker 内的 [bridge.py](../smoldataenvs/bridge.py) → [Mini-SWE run_agent.py](../../mini_swe_agent/run_agent.py)。当前自定义 runner 忽略 `TASK_CONFIG`，修改这个 YAML 不能切换 harness。换 harness 需要对应的 runner 和环境适配。`SMOL_AGENT_TIMEOUT` 是宿主机 service 的参数。
+- **集群部署** 单独放在 [runtime/](runtime/)。[node.sh](runtime/node.sh) 负责作业锁、日志、sandbox 和 Apptainer，[stage.sh](runtime/stage.sh) 首次准备节点。共享的 [SmolDataEnvs 组件](../smoldataenvs/) 同时供 27B、30B 使用。
+
+### 快速检查启动参数
+
+在 Linux 仓库根目录运行 `bash examples/prefix_sampling/smol30/tests/launcher.sh`。测试用临时命令捕获原生脚本的 Ray 提交参数，不启动 Ray，不需要 GPU。它检查三种模式、Baseline 和 Prefix 的配置差异，以及命令行覆盖训练步数。
+
 ## 1. 已有 Crusoe 共享数据，直接开始
 
 在登录节点只进入已分配的作业。把 123456 换成自己的空闲作业号。不要在已经有训练运行的节点重复启动。
@@ -65,19 +84,19 @@ export SMOL_AGENT_TIMEOUT=900
 source ./config.sh
 ```
 
-- `SIF` 是当前 1112 ROCm 训练镜像，需有 /opt/venv/bin/python、PyTorch、Ray、Megatron 和 vLLM。模型目录按当前 16 个 safetensors 分片检查。Docker sandbox 镜像按 digest 固定在 [stage.sh](stage.sh) 和 [service.py](../smol27/service.py)。
+- `SIF` 是当前 1112 ROCm 训练镜像，需有 /opt/venv/bin/python、PyTorch、Ray、Megatron 和 vLLM。模型目录按当前 16 个 safetensors 分片检查。[service.py](../smoldataenvs/service.py) 固定了 Docker sandbox 镜像的 digest，准备节点时读取同一份 digest。
 - 默认 `RUN_TAG=smol30-<作业号>`，日志放在 `$HOME/ps-run/$RUN_TAG`，本地模型、代码和编译缓存放在 `$LOCAL_ROOT/$USER-$RUN_TAG`。换版本、模型、数据或首次准备失败时，先换一个新的 RUN_TAG 再 source。不要覆盖正在使用的目录。脚本使用 Unix socket，保持本地路径简短。
-- [go.sh](go.sh) 调用 [train_qwen3_moe.sh](../../quickstart/training/train_qwen3_moe.sh)。运行模式是 colocate_async，训练 TP2 / PP1 / CP1 / EP4 / ETP1，推理 TP2，并发 128。上下文 8192 + 24576。该 [Qwen Coder](https://huggingface.co/Qwen/Qwen3-Coder-30B-A3B-Instruct) 只支持 non-thinking，保留 enable_thinking=False 以匹配实跑参数。
+- [train.sh](train.sh) 调用 [train_qwen3_moe.sh](../../quickstart/training/train_qwen3_moe.sh)。运行模式是 colocate_async，训练 TP2 / PP1 / CP1 / EP4 / ETP1，推理 TP2，并发 128。上下文 8192 + 24576。该 [Qwen Coder](https://huggingface.co/Qwen/Qwen3-Coder-30B-A3B-Instruct) 只支持 non-thinking，保留 enable_thinking=False 以匹配实跑参数。
 - 64 prompts × 8 条首采，PPO mini batch 64，micro batch 1，GRPO 不除组内标准差。两边均过滤全对和全错组，不补采。有效样本不足时由 verl 补 loss mask 为零的占位行。整批无有效组会报错。
 - [Prefix 采样](../../../uni_agent/prefix_sampling.py) 从少数类轨迹选前缀。8 条里成功数 k 为 1 或 7 时替换多数类 3 条，2 或 6 时替换 2 条。直接替换，不为追求 4/8 重试。前缀额外采样要计入成本，固定首采数量不保证总计算量相同。
-- agent 达到 900 秒且已有成功调用、未发现推理故障、容器仍正常运行时保留轨迹并给 0 分。它会参与组内均值。基础设施异常走失败路径。两组都用 Mini-SWE 和同一个 [Docker runner](../smol27/service.py)。pilot 的提前退出只修改节点本地 verl 副本，受 PS30_ROLLOUT_ONLY 控制。
+- agent 达到 900 秒且已有成功调用、未发现推理故障、容器仍正常运行时保留轨迹并给 0 分。它会参与组内均值。基础设施异常走失败路径。两组都用 Mini-SWE 和同一个 [Docker runner](../smoldataenvs/service.py)。pilot 的提前退出只修改节点本地 verl 副本，受 PS30_ROLLOUT_ONLY 控制。
 
 ## 3. 看进度、结果与故障
 
 从本目录执行，按需替换作业号或目录。下面每 900 秒读取两组日志一次，Ctrl+C 只退出查看。
 
 ```bash
-watch -n 900 bash status.sh "$HOME/ps-run/smol30-123456" "$HOME/ps-run/smol30-123457"
+watch -n 900 bash tools/status.sh "$HOME/ps-run/smol30-123456" "$HOME/ps-run/smol30-123457"
 ```
 
 单次训练定位如下。若重新登录，先在作业节点的本目录恢复相同环境变量并 source config.sh。
@@ -104,10 +123,10 @@ cat "$R/status.log"
 仅对单批 pilot，可用下面命令输出 k 分布和逐题 CSV。多步训练题目会重复，不能用此脚本按题名合并。若回放无效，实际替换数以 job.log 为准。
 
 ```bash
-(cd "$B" && python3 "$here30/summary.py" && python3 "$here30/groups.py")
+(cd "$B" && python3 "$here30/tools/summary.py" && python3 "$here30/tools/groups.py")
 ```
 
-意外中断后先确认训练已停，再运行 `python3 cleanup.py` 查看挂载当前 W/tools 的 sandbox 数量。确需停止这些残留容器时才加 `--stop`。不要对共享节点做全局 Docker 清理。
+意外中断后先确认训练已停，再运行 `python3 tools/cleanup.py` 查看挂载当前 W/tools 的 sandbox 数量。确需停止这些残留容器时才加 `--stop`。不要对共享节点做全局 Docker 清理。
 
 ## 4. 没有现成数据时从头构建
 
@@ -118,16 +137,16 @@ cd "$HOME/uni-agent-smol30/examples/prefix_sampling/smol30"
 export SMOL_ROOT="/shared_nfs/$USER/ps-run/data/smol30-new"
 source ./config.sh
 mkdir -p "$B"
-uv run --no-project --python 3.12 --with pyarrow python build.py --clone
+uv run --no-project --python 3.12 --with pyarrow python data/build.py --clone
 (
   cd "$B" || exit 1
   set -e
-  uv run --no-project --python 3.12 --with pyarrow python "$here30/prep.py"
-  uv run --no-project --python 3.12 --with pyarrow python "$here30/inspect_sets.py"
-  uv run --no-project --python 3.12 --with huggingface_hub python "$here30/fetch_inputs.py"
+  uv run --no-project --python 3.12 --with pyarrow python "$here30/data/prep.py"
+  uv run --no-project --python 3.12 --with pyarrow python "$here30/data/inspect_sets.py"
+  uv run --no-project --python 3.12 --with huggingface_hub python "$here30/data/fetch_inputs.py"
 )
 ```
 
-[build.py](build.py) 固定 FineEnvs 的 [Harbor train](https://huggingface.co/datasets/FineEnvs/SmolDataEnvs-harbor-train)、[eval](https://huggingface.co/datasets/FineEnvs/SmolDataEnvs-harbor-eval)、[test](https://huggingface.co/datasets/FineEnvs/SmolDataEnvs-harbor-test) 版本。已存在 raw 三个 checkout 时去掉 --clone。按任务 ID、notebook、规范化问题及指令去重，5000 道训练题剩 4925 道，取 716 道 Hard。数据源本身仍可能重叠。审计见 ready/audit.json。
+[build.py](data/build.py) 固定 FineEnvs 的 [Harbor train](https://huggingface.co/datasets/FineEnvs/SmolDataEnvs-harbor-train)、[eval](https://huggingface.co/datasets/FineEnvs/SmolDataEnvs-harbor-eval)、[test](https://huggingface.co/datasets/FineEnvs/SmolDataEnvs-harbor-test) 版本。已存在 raw 三个 checkout 时去掉 --clone。按任务 ID、notebook、规范化问题及指令去重，5000 道训练题剩 4925 道，取 716 道 Hard。数据源本身仍可能重叠。审计见 ready/audit.json。
 
-[prep.py](prep.py) 用 seed 42 在已有 Hard 顺序上打乱并循环到 6400 个题位，672 题出现 9 次，44 题出现 8 次。验证只取官方 eval 的 54 道 Hard。train.parquet 用于 pilot，full.parquet 用于正式训练。输入来自 171 个 bucket 前缀。换根目录要重建 parquet，因为任务路径是绝对路径。
+[prep.py](data/prep.py) 用 seed 42 在已有 Hard 顺序上打乱并循环到 6400 个题位，672 题出现 9 次，44 题出现 8 次。验证只取官方 eval 的 54 道 Hard。train.parquet 用于 pilot，full.parquet 用于正式训练。输入来自 171 个 bucket 前缀。换根目录要重建 parquet，因为任务路径是绝对路径。
