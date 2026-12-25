@@ -13,6 +13,7 @@ RAY
 chmod +x "$tmp/ray"
 export PATH="$tmp:$PATH"
 
+unset RESUME_FROM RESUME_KIND
 source examples/prefix_sampling/smol30/run.sh
 for MODE in baseline prefix pilot; do
     select_mode "$MODE"
@@ -21,6 +22,8 @@ for MODE in baseline prefix pilot; do
         tail "$tmp/trace" >&2
         exit 1
     }
+    grep -Fxq '++trainer.resume_mode=disable' "$tmp/$MODE"
+    grep -Fxq '++actor_rollout_ref.actor.checkpoint.save_contents=[model,optimizer,extra,hf_model]' "$tmp/$MODE"
     grep -Fxq "++actor_rollout_ref.rollout.custom.agent_framework.prefix_sampling=$PREFIX" "$tmp/$MODE"
     grep -Fxq '++algorithm.norm_adv_by_std_in_grpo=False' "$tmp/$MODE"
     grep -Fxq 'actor_rollout_ref.actor.ppo_mini_batch_size=64' "$tmp/$MODE"
@@ -36,4 +39,27 @@ diff -u <(sed 's/ps30_baseline/ps30_prefix/g;s/prefix_sampling=False/prefix_samp
 bash examples/prefix_sampling/smol30/train.sh ++trainer.total_training_steps=2 >"$tmp/custom" 2>"$tmp/trace"
 grep -Fxq ++trainer.total_training_steps=2 "$tmp/custom"
 [[ $(cat "$tmp/expected_steps") == 2 ]]
+for MODE in baseline prefix; do
+    select_mode "$MODE"
+    export MODE PREFIX VALIDATE RESUME_FROM=/ps30_resume/global_step_5
+    for RESUME_KIND in full legacy; do
+        export RESUME_KIND
+        out="$tmp/$MODE-$RESUME_KIND"
+        bash examples/prefix_sampling/smol30/train.sh >"$out" 2>"$tmp/trace"
+        grep -Fxq '++trainer.resume_mode=resume_path' "$out"
+        grep -Fxq "++trainer.resume_from_path=$RESUME_FROM" "$out"
+        grep -Fxq '++actor_rollout_ref.actor.checkpoint.save_contents=[model,optimizer,extra,hf_model]' "$out"
+        expected='[model,optimizer,extra,hf_model]'
+        if [[ $RESUME_KIND == legacy ]]; then
+            expected='[model,hf_model]'
+        else
+            grep -Fxq '++actor_rollout_ref.actor.optim.use_checkpoint_opt_param_scheduler=True' "$out"
+        fi
+        grep -Fxq "++actor_rollout_ref.actor.checkpoint.load_contents=$expected" "$out"
+    done
+done
+if bash examples/prefix_sampling/smol30/train.sh ++trainer.total_training_steps=5 >"$tmp/bad" 2>&1; then
+    echo "Accepted a checkpoint at the target step" >&2
+    exit 1
+fi
 echo "Native launcher arguments verified"

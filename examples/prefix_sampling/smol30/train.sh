@@ -41,12 +41,38 @@ done
 [[ $steps =~ ^[1-9][0-9]*$ ]] || { echo "Expected a positive step count" >&2; exit 2; }
 printf '%s\n' "$steps" > "$R/expected_steps"
 
+# The native launcher exports HF weights only. Keep the HF export and add
+# Megatron optimizer + LR scheduler and random state for both training arms.
+full='[model,optimizer,extra,hf_model]'
+checkpoint=("++actor_rollout_ref.actor.checkpoint.save_contents=$full")
+if [[ -n ${RESUME_FROM:-} ]]; then
+    saved_step=${RESUME_FROM##*global_step_}
+    [[ $saved_step =~ ^[1-9][0-9]*$ && $saved_step -lt $steps ]] || {
+        echo "Total steps ($steps) must exceed the saved step ($saved_step)" >&2
+        exit 2
+    }
+    load=$full
+    if [[ $RESUME_KIND == legacy ]]; then
+        load='[model,hf_model]'
+    else
+        # Megatron otherwise skips the scheduler even with optimizer state present.
+        checkpoint+=(++actor_rollout_ref.actor.optim.use_checkpoint_opt_param_scheduler=True)
+    fi
+    checkpoint+=(
+        "++actor_rollout_ref.actor.checkpoint.load_contents=$load"
+        ++trainer.resume_mode=resume_path
+        "++trainer.resume_from_path=$RESUME_FROM"
+        ++trainer.del_local_ckpt_after_load=False
+    )
+else
+    checkpoint+=(++trainer.resume_mode=disable)
+fi
+
 training=(
     ++algorithm.norm_adv_by_std_in_grpo=False
     "++trainer.total_training_steps=$steps"
     ++trainer.save_freq=5
     ++trainer.max_actor_ckpt_to_keep=2
-    ++trainer.resume_mode=disable
     "++trainer.val_before_train=$VALIDATE"
     ++actor_rollout_ref.rollout.val_kwargs.n=3
     "trainer.logger=['console']"
@@ -61,4 +87,4 @@ rocm=(
 )
 
 bash examples/quickstart/training/train_qwen3_moe.sh \
-    "${sampling[@]}" "${training[@]}" "${rocm[@]}" "${extra[@]}"
+    "${sampling[@]}" "${checkpoint[@]}" "${training[@]}" "${rocm[@]}" "${extra[@]}"

@@ -25,6 +25,10 @@ create_run() {
     export R="$B/$MODE-$(date +%s)"
     mkdir "$R"
     cp "$B/$data.parquet" "$R/train.parquet"
+    if [[ -n $resume_source ]]; then
+        printf '%s\n' "$resume_source" >"$R/resumed_from"
+        echo "Resume ($resume_kind): $resume_source"
+    fi
     echo "$R" >"$B/$MODE.latest"
     echo "Logs: $R"
     exec >"$R/launch.log" 2>&1
@@ -60,7 +64,13 @@ run_container() {
     if [[ $MODE == pilot ]]; then
         python3 "$here30/runtime/pilot.py" "$W/repo/verl/verl/trainer/ppo/v1/trainer_base.py"
     fi
-    apptainer exec --cleanenv --pwd "$W/repo" \
+    local -a resume_args=()
+    if [[ -n $resume_source ]]; then
+        # Bind a stable path even when the new allocation has a different CKPT_BASE.
+        local target="/ps30_resume/${resume_source##*/}"
+        resume_args=(--bind "$resume_source:$target:ro" --env "RESUME_FROM=$target" --env "RESUME_KIND=$resume_kind")
+    fi
+    apptainer exec "${resume_args[@]}" --cleanenv --pwd "$W/repo" \
         --bind "$W:$W" --bind "$B:$B" --bind "$CKPT_BASE:$CKPT_BASE" \
         --bind "$HOME/.ray/auth_token:$HOME/.ray/auth_token:ro" --bind "$tmp:/tmp" \
         --env "B=$B" --env "R=$R" --env "W=$W" --env "CKPT_BASE=$CKPT_BASE" \

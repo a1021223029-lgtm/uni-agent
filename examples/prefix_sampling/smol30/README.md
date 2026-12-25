@@ -116,7 +116,7 @@ cat "$R/status.log"
 | launch.log、smoke.log、head.log、submit.log | 启动、sandbox 冒烟、Ray 和 Hydra 提交排错 |
 | job.log | 检查 prefix_sampling 开关、ppo_mini_batch_size、norm_adv_by_std_in_grpo、step、reward、验证、耗时 |
 | service.log | SM5_RESULT、SM5_TIMEOUT、SM5_ERROR，包含冒烟、训练、重采样和验证，不能直接当验证分母 |
-| `$CKPT_BASE/<运行目录名>/ckpts` | 每 5 步保存，最多保留最近 2 个 actor checkpoint。resume_mode=disable，重启会从头训练 |
+| `$CKPT_BASE/<运行目录名>/ckpts` | 每 5 步保存，最多保留最近 2 个 actor checkpoint。默认从头训练，续训必须显式指定来源，见下节 |
 
 正式任务检查 Ray succeeded、step 100、最终验证和 checkpoint。验证为 Hard 54 题 × 3，报告实际通过条数、有效分母和缺失。对照要同时记录首采、rerollout_sessions、replaced_sessions、有效训练行数、rollout 时间与端到端时间。WandB 默认关闭。
 
@@ -128,7 +128,46 @@ cat "$R/status.log"
 
 意外中断后先确认训练已停，再运行 `python3 tools/cleanup.py` 查看挂载当前 W/tools 的 sandbox 数量。确需停止这些残留容器时才加 `--stop`。不要对共享节点做全局 Docker 清理。
 
-## 4. 没有现成数据时从头构建
+## 4. 断点续训
+
+**不带恢复参数会从头训练。** 新版 Baseline 和 Prefix 默认每 5 步保存模型（保留 HF 导出）、优化器、学习率调度器、训练端 RNG、数据加载进度和异步 TransferQueue。保留最近两个 actor 存档，旧运行目录不会自动清理。优化器分片会增加磁盘用量和保存时间，先确认共享盘剩余空间。
+
+### 恢复最近一次完成的存档
+
+先确认旧训练已经停止。在新的作业节点上按第 1 节进入 tmux 和本目录，使用相同模型、数据顺序和并行配置。换节点时旧路径应在共享盘上可读。代码版本变更时设置新 `RUN_TAG` 并重新 source config.sh。下面的目录为示例，替换成原运行路径，不要用新作业的目录。
+
+```bash
+OLD=/shared_nfs/$USER/ps-run/smol30-123456/baseline-1798169256/ckpts
+cat "$OLD/latest_checkpointed_iteration.txt"
+bash run.sh baseline --resume "$OLD"
+```
+
+也可以指定某一步。Prefix 使用自己的存档，不能与 Baseline 混用。
+
+```bash
+OLD=/shared_nfs/$USER/ps-run/smol30-123457/prefix-1798169999/ckpts
+bash run.sh prefix --resume "$OLD/global_step_20" ++trainer.total_training_steps=100
+```
+
+- `--resume` 紧跟模式，接受 `ckpts/` 或 `global_step_N/`，不要指向 `actor/` 或 HF 目录。目录模式读取 verl 的 `latest_checkpointed_iteration.txt`，不会猜测未写完的最新目录。目标 100 表示从 20 接着跑到 100。pilot 不支持恢复。
+- 预检查会核对 actor 清单、步数、关键文件、模型分片及队列目录，失败时停止。它不能替代实际加载或检测所有数据损坏。只加载自己信任的训练存档。必要时显式指定上一个完整步数。
+- 脚本只读挂载旧存档，交给 verl 的 `resume_path` 加载，新日志和后续存档写入独立目录。新日志目录里的 `resumed_from` 记录来源。不要手工覆盖 `trainer.resume_mode` 或 `trainer.resume_from_path`。
+- 在新 `job.log` 中检查 `Resuming from`、`Loaded optimizer checkpoint`、`Loaded LR scheduler checkpoint`、`Loaded RNG states`、`Loading TransferQueue state` 和后续 step。Megatron 完整续训显式开启 `use_checkpoint_opt_param_scheduler`。异步任务可能重新发出未完成的请求，恢复不保证采样结果逐条一致。
+
+### 旧版仅保存模型的实验
+
+旧版 `model,hf_model` 存档无法补回优化器、调度器或 RNG。若已有 `data.pt` 和 `transfer_queue`，可以明确接受这些状态重新初始化，再用下列方式保留权重、步数与数据进度。后续保存使用完整格式。分析结果时记录这次重置。
+
+```bash
+# OLD 指向旧版对应组的 ckpts/ 目录
+bash run.sh baseline --resume-legacy "$OLD"
+# Prefix 同理，使用自己的旧目录
+# bash run.sh prefix --resume-legacy "$OLD"
+```
+
+只检查存档结构、不启动训练可用 `python3 runtime/checkpoint.py "$OLD" baseline`，旧格式加 `--legacy`。运行 `python3 tests/test_checkpoint.py` 可测试存档校验。
+
+## 5. 没有现成数据时从头构建
 
 在作业节点上使用新目录，需要访问 Hugging Face 及公开 bucket。已有完整共享数据时跳过。两个作业可以复用同一份完成的数据，避免同时写入。已准备的本地输入按 `inputs/<BUCKET_PREFIX>/input/` 存放。
 
