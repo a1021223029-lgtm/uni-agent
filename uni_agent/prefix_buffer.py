@@ -1,5 +1,7 @@
 """Trainer-side V1 sampler extensions. No extra rollout is issued for an empty slot."""
 
+import weakref
+
 from verl.trainer.ppo.v1 import replay_buffer
 from verl.trainer.ppo.v1.replay_buffer import ReplayBuffer, ReplayBufferAsync
 
@@ -44,12 +46,16 @@ class _BudgetGuard:
             raise RuntimeError("Prefix framework error. Check the rollout worker logs. Refusing to refill.")
         return super()._terminal_eviction_reasons(global_steps, partition_id)
 
+    def _read_feedback(self, tags, selected_prompt_uids):
+        pass
+
     def _materialize_batch(self, partition_id, selected_prompt_uids, partition_snapshot):
         # The base buffer clears prompt tags during materialization. Read only
         # selected UIDs so async submissions are counted exactly once.
         pairs = []
         if partition_id == "train":
             tags = replay_buffer.tq.kv_list(partition_id)[partition_id]
+            self._read_feedback(tags, selected_prompt_uids)
             pairs = [tags[uid]["prefix_pair"] for uid in selected_prompt_uids if "prefix_pair" in tags[uid]]
         batch = super()._materialize_batch(partition_id, selected_prompt_uids, partition_snapshot)
         if partition_id == "train" and not batch.keys:
@@ -64,3 +70,23 @@ class BudgetSyncBuffer(_BudgetGuard, ReplayBuffer):
 
 class BudgetAsyncBuffer(_BudgetGuard, ReplayBufferAsync):
     """Retain V1 warmup, ready-first sampling and dropless version control."""
+
+
+class GresoAsyncBuffer(BudgetAsyncBuffer):
+    """Consume prompt tags before the V1 buffer clears discarded groups."""
+
+    def __init__(self, **kwargs):
+        # Pinned V1 passes trainer._add_prompts_to_generate as the refill
+        # callback before building the loader. We need its owner, never refill.
+        self._trainer = weakref.ref(kwargs["refill_fn"].__self__)
+        super().__init__(**kwargs)
+
+    def _read_feedback(self, tags, selected_prompt_uids):
+        results = [tags[uid]["greso_result"] for uid in selected_prompt_uids]
+        self._metrics = self._trainer().train_dataloader.selector.observe(results)
+
+    def sample(self, global_steps, partition_id, batch_size):
+        batch, metrics = super().sample(global_steps, partition_id, batch_size)
+        if partition_id == "train":
+            metrics.update(self._metrics)
+        return batch, metrics

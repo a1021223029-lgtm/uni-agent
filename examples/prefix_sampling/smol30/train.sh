@@ -29,6 +29,9 @@ sampling=(
     ++data.shuffle=False
     ++data.apply_chat_template_kwargs.enable_thinking=False
 )
+if [[ $MODE == greso ]]; then
+    sampling+=("++$framework.greso=True")
+fi
 steps=100
 # Keep the completion check in sync with explicit step overrides.
 extra=()

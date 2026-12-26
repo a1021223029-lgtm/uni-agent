@@ -39,6 +39,23 @@ class TestPrefixConfig(unittest.TestCase):
             configure_prefix_sampling(cfg)
             self.assertEqual(original, OmegaConf.to_container(cfg, resolve=False))
 
+    def test_greso_is_colocated_and_exclusive(self):
+        args = (
+            AF + "greso=true",
+            "trainer.total_training_steps=100",
+            "data.shuffle=false",
+            "trainer.v1.colocate_async.num_warmup_batches=0",
+        )
+        cfg = recipe(*args, mode="colocate_async")
+        configure_prefix_sampling(cfg)
+        self.assertEqual(cfg.trainer.v1.sampler.custom_sampler.name, "GresoAsyncBuffer")
+        self.assertEqual(cfg.data.custom_dataloader._target_, "uni_agent.greso.GresoLoader")
+        for mode in ("separate_async", "sync"):
+            with self.assertRaisesRegex(ValueError, "colocate_async"):
+                configure_prefix_sampling(recipe(*args, mode=mode))
+        with self.assertRaisesRegex(ValueError, "no prefix"):
+            configure_prefix_sampling(recipe(*args, AF + "prefix_sampling=true", mode="colocate_async"))
+
     def test_single_override(self):
         for mode in ("sync", "colocate_async", "separate_async"):
             with self.subTest(mode=mode):

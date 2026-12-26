@@ -59,13 +59,21 @@ class PrefixFramework(fw.GatewayAgentFramework):
         af = config.actor_rollout_ref.rollout.custom.agent_framework
         kwargs.update(
             prefix_sampling=af.get("prefix_sampling", False),
+            greso=af.get("greso", False),
             rollout_dispatch_size=af.get("rollout_dispatch_size", 0),
             trainer_mode=config.trainer.v1.trainer_mode,
         )
         return kwargs
 
     def __init__(
-        self, gateway_manager, *, prefix_sampling=True, rollout_dispatch_size=0, trainer_mode="sync", **kwargs
+        self,
+        gateway_manager,
+        *,
+        prefix_sampling=True,
+        greso=False,
+        rollout_dispatch_size=0,
+        trainer_mode="sync",
+        **kwargs,
     ):
         super().__init__(_Gateway(gateway_manager), **kwargs)
         self._n = int(self._rollout_config["n"])
@@ -74,6 +82,7 @@ class PrefixFramework(fw.GatewayAgentFramework):
         if type(rollout_dispatch_size) is not int or rollout_dispatch_size < 0:
             raise ValueError("rollout_dispatch_size must be a nonnegative integer")
         self._prefix_sampler = PrefixSampler(self._n) if prefix_sampling else None
+        self._greso = greso
         self._dispatch_size = rollout_dispatch_size
         self._trainer_mode = trainer_mode
 
@@ -183,6 +192,10 @@ class PrefixFramework(fw.GatewayAgentFramework):
             accepted = k not in (None, 0, self._n)
             errors = [result for result in outcomes if isinstance(result, Exception)]
             tag = {"status": "finished"}
+            if self._greso:
+                from uni_agent.greso import task_id
+
+                tag["greso_result"] = [task_id(fields), -1 if k is None else k]
             attempts = replaced = successes = 0
             if plan is not None:
                 slots = sampler.replacement_slots(outcomes, plan)

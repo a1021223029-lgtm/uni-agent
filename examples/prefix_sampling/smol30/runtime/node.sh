@@ -19,6 +19,9 @@ prepare_node() {
         echo "Node or revision changed. Set a fresh RUN_TAG before staging." >&2
         exit 1
     fi
+    if [[ $MODE == greso ]]; then
+        python3 "$here30/runtime/prepare_greso.py" "$W/repo"
+    fi
 }
 
 create_run() {

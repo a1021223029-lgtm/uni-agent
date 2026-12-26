@@ -1,25 +1,25 @@
-# Qwen3-Coder-30B-A3B-Instruct 在 SmolDataEnvs Hard 上的 Prefix Sampling
+# Qwen3-Coder-30B-A3B-Instruct 在 SmolDataEnvs Hard 上的 Baseline、GRESO 和 Prefix Sampling
 
-这个目录复现单机 8 × MI355X 的 Mini-SWE 对照。每个实验独占一台作业节点。Baseline 与 Prefix 可在两台机器同时运行。共用数据顺序、GRPO 配置和超时规则。正式实验默认从原始模型训练 100 步，每 5 步验证和保存。
+这个目录复现单机 8 × MI355X 的 Mini-SWE 对照。每个实验独占一台作业节点。各组可在不同机器同时运行。共用候选数据顺序、GRPO 配置和超时规则。正式实验默认从原始模型训练 100 步，每 5 步验证和保存。
 
 ## 从哪里读代码
 
 | 想做什么 | 入口 |
 |---|---|
-| 选 baseline、prefix 或 pilot | [run.sh](run.sh) 开头的模式表 |
+| 选 baseline、greso、prefix 或 pilot | [run.sh](run.sh) 开头的模式表 |
 | 查看模型、数据、并行、GRPO、Prefix、验证参数 | [train.sh](train.sh) |
 | 换权重目录、SIF、数据根目录或超时 | [config.sh](config.sh) |
 | 检查数据、日志或残留容器 | [data/](data/) 和 [tools/](tools/) |
 
 训练主线是 `run.sh` → [容器内初始化 Ray](runtime/container.sh) → [train.sh](train.sh) → [原生 train_qwen3_moe.sh](../../quickstart/training/train_qwen3_moe.sh) → [uni_agent/train.py](../../../uni_agent/train.py) → verl。原生脚本保留训练默认值。`train.sh` 用 export 设置它已支持的参数，额外的 Hydra 参数按 sampling、training、rocm 分组，最后追加命令行参数。例如只跑两步可用 `bash run.sh prefix ++trainer.total_training_steps=2`。
 
-- **Baseline 与 Prefix** 都启用 `fixed_rollout_budget=True`，因此两组都会经过 [PrefixFramework](../../../uni_agent/prefix_framework.py) 和 [预算控制](../../../uni_agent/prefix_buffer.py)。只有 Prefix 开启重采样。pilot 额外开启初始验证，并在首次采样后退出。
+- **Baseline、GRESO 与 Prefix** 都启用 `fixed_rollout_budget=True`，因此三组都会经过 [PrefixFramework](../../../uni_agent/prefix_framework.py) 和 [预算控制](../../../uni_agent/prefix_buffer.py)。只有 Prefix 开启重采样。pilot 额外开启初始验证，并在首次采样后退出。
 - **Mini-SWE 与 Docker** 的调用链是 [smolclient.py](../smoldataenvs/smolclient.py) → [service.py](../smoldataenvs/service.py) → Docker 内的 [bridge.py](../smoldataenvs/bridge.py) → [Mini-SWE run_agent.py](../../mini_swe_agent/run_agent.py)。当前自定义 runner 忽略 `TASK_CONFIG`，修改这个 YAML 不能切换 harness。换 harness 需要对应的 runner 和环境适配。`SMOL_AGENT_TIMEOUT` 是宿主机 service 的参数。
 - **集群部署** 单独放在 [runtime/](runtime/)。[node.sh](runtime/node.sh) 负责作业锁、日志、sandbox 和 Apptainer，[stage.sh](runtime/stage.sh) 首次准备节点。共享的 [SmolDataEnvs 组件](../smoldataenvs/) 同时供 27B、30B 使用。
 
 ### 快速检查启动参数
 
-在 Linux 仓库根目录运行 `bash examples/prefix_sampling/smol30/tests/launcher.sh`。测试用临时命令捕获原生脚本的 Ray 提交参数，不启动 Ray，不需要 GPU。它检查三种模式、Baseline 和 Prefix 的配置差异，以及命令行覆盖训练步数。
+在 Linux 仓库根目录运行 `bash examples/prefix_sampling/smol30/tests/launcher.sh`。测试用临时命令捕获原生脚本的 Ray 提交参数，不启动 Ray，不需要 GPU。它检查四种模式、Baseline、GRESO 和 Prefix 的配置差异，以及命令行覆盖训练步数。
 
 ## 1. 已有 Crusoe 共享数据，直接开始
 
@@ -42,10 +42,10 @@ tmux -L smol30 new -s train
 
 ```bash
 cd "$HOME"
-git clone --recurse-submodules -b codex/smol30-prefix-rl \
-  https://github.com/a1021223029-lgtm/uni-agent.git uni-agent-smol30
-cd "$HOME/uni-agent-smol30/examples/prefix_sampling/smol30"
-git -C "$HOME/uni-agent-smol30" submodule status --recursive
+git clone --recurse-submodules -b codex/smol30-greso \
+  https://github.com/a1021223029-lgtm/uni-agent.git uni-agent-smol30-greso
+cd "$HOME/uni-agent-smol30-greso/examples/prefix_sampling/smol30"
+git -C "$HOME/uni-agent-smol30-greso" submodule status --recursive
 source ./config.sh
 printf '%s\n' "$JOB" "$B" "$D" "$SMOL_ROOT" "$MODEL_SRC" "$SIF"
 command -v docker apptainer uv flock
@@ -55,7 +55,7 @@ test -s "$HOME/.ray/auth_token" || echo "Missing Ray token"
 
 已有 checkout 却没有子模块时，在仓库根目录执行 `git submodule update --init --recursive`。预期 verl 为 `769b3e60`。脚本从 Git HEAD 导出代码，修改后需先提交。模型、SIF、训练数据、凭据均不随 Git 分发。Ray 使用当前用户的私有 token 文件，缺少时按集群的 Ray 配置准备，不要提交凭据。
 
-**在当前节点选一个命令执行**。建议首次在空闲节点先跑 pilot。要直接训练就选择 baseline 或 prefix。准备过程会自动生成 parquet、复制模型和镜像、准备 Docker 与 Mini-SWE 环境并执行冒烟检查。首次需要访问 Python 包源和 Docker 仓库。
+**在当前节点选一个命令执行**。建议首次在空闲节点先跑 pilot。要直接训练就选择 baseline、greso 或 prefix。准备过程会自动生成 parquet、复制模型和镜像、准备 Docker 与 Mini-SWE 环境并执行冒烟检查。首次需要访问 Python 包源和 Docker 仓库。
 
 ```bash
 bash run.sh pilot      # 初始验证 + 64 组 Prefix 采样，不更新权重
@@ -66,10 +66,47 @@ bash run.sh baseline   # 正式对照组
 ```
 
 ```bash
-bash run.sh prefix     # 正式实验组
+bash run.sh greso      # GRESO 预筛选实验组
+```
+
+```bash
+bash run.sh prefix     # Prefix 实验组
 ```
 
 按 Ctrl+B 再按 D 离开。重新进入同一作业节点后用 `tmux -L smol30 attach -t train`。不需要在登录节点保留长期 srun 客户端。pilot 结束后先确认 Ray 已退出、GPU 空闲，再启动正式任务。不要把 pilot 当作正式训练恢复点。
+
+## GRESO 实验
+
+在作业节点的 tmux 内按第 1 节准备环境，进入本目录。原生 Qwen3 启动脚本、Mini-SWE、Docker 和 verl 子模块均沿用 Baseline。首次运行请在 source config.sh 前设置独立 RUN_TAG，避免命中旧节点副本。
+
+```bash
+export RUN_TAG="greso-${SPUR_JOB_ID:-$SLURM_JOB_ID}-v1"
+source ./config.sh
+bash run.sh greso
+```
+
+- 仅支持 **colocate_async**、零 warmup、按文件顺序取候选、每组 8 条、二元奖励。与 Prefix 互斥。正式运行 100 步、每 5 步验证并保存，验证集不筛选。与 Baseline 对比时用同一版数据、模型和超时配置。
+- 每步先在 CPU 上筛题，继续读下一条候选，凑齐 **64 道不同的题** 才提交，共 512 条训练 rollout。候选筛选不调用模型、不启动 sandbox。全对、全错在 rollout 后仍会剔除，不再补采。固定的是首采条数，有效训练组数、token 和耗时可以不同。100 步共请求 51,200 条训练 rollout，验证另计。
+- 以 task.metadata.instance_id 作为跨轮稳定 ID。候选序列为原来的 6400 行，读完循环使用，避免提前耗尽。最多扫描一遍文件，仍不足时从已跳过的不同题里按顺序补足，记录 fallback；若文件本身不足 64 道不同的题就报错。首轮无历史时正常采样，716 道题约在第 12 步开始出现历史筛选效果。只跑两步仅能验启动。
+- 固定使用 [GRESO 官方选择器](https://github.com/Infini-AI-Lab/GRESO/blob/5edb9e60a5b3402fb335e2f2d75cb4b5144a2175/verl/trainer/ttis/presampling_selector.py) 的 DataProfiler.add_reward、easy_probabilistic_skip、hard_probabilistic_skip。连续全对或全错 z 次，保留概率为 max(p^z, 0.01)。[官方参数](https://github.com/Infini-AI-Lab/GRESO/blob/5edb9e60a5b3402fb335e2f2d75cb4b5144a2175/train-scripts/math_qwen_7b_dm_greso.sh) 的两个 p 从 0.5 开始，每步按全对/全错占比相对目标 1/12、1/6 调整 ±0.01，范围 0.05–0.95。无效组不更新历史也不进入占比分母。目标仅控制探索率，并不保证达到目标。
+- 只在 GRESO 模式下，[准备脚本](runtime/prepare_greso.py) 下载这一份固定版本源码并校验 SHA-256，放入节点临时工作副本。无需安装官方仓库中的旧版 verl。作业节点不通 GitHub 时，可提前在能联网的机器下载并复制到共享盘，在运行前设置以下变量。请保留原始字节和换行。
+
+```bash
+export GRESO_SELECTOR_PATH="$HOME/presampling_selector.py"
+curl -fL https://raw.githubusercontent.com/Infini-AI-Lab/GRESO/5edb9e60a5b3402fb335e2f2d75cb4b5144a2175/verl/trainer/ttis/presampling_selector.py -o "$GRESO_SELECTOR_PATH"
+```
+
+[选择器与数据加载](../../../uni_agent/greso.py) 使用 verl 的 data.custom_dataloader 接口。[回放缓冲区](../../../uni_agent/prefix_buffer.py) 在清理 TransferQueue 前读取所选 UID 的实际结果。该适配依赖当前固定版本 V1 的 trainer 绑定回调，升级 verl 时需重测。
+
+**检查日志**。job.log 中 greso/selected 应为 64，requested_sessions 为 512，rerollout_sessions 为 0。greso/candidates 为读取的候选行数，含批内重复；greso/fallback 表示扫描上限后的补位数。查看 greso/mixed、all_correct、all_wrong、invalid、coverage、p_easy 和 p_hard。以相同累计 rollout、token 和 GPU 小时分别比较 Hard mean@3，不把有效组比例直接当成准确率提升。
+
+**续训**。只接受同模式完整存档。历史、候选游标、两个探索率和选择器 RNG 与题目顺序签名一起写入 data.pt。恢复时保持相同训练数据顺序、批大小与组大小。更换作业节点时按第 4 节恢复。
+
+```bash
+bash run.sh greso --resume /path/to/greso-123456/ckpts
+```
+
+在仓库根目录用 python -m unittest discover -s tests/uni_agent -p test_greso.py 检查筛选、回填和恢复。设置 GRESO_SELECTOR_PATH 后会额外测试固定版本官方代码。
 
 ## 2. 哪些参数要改
 
@@ -102,7 +139,7 @@ watch -n 900 bash tools/status.sh "$HOME/ps-run/smol30-123456" "$HOME/ps-run/smo
 单次训练定位如下。若重新登录，先在作业节点的本目录恢复相同环境变量并 source config.sh。
 
 ```bash
-mode=prefix   # baseline / prefix / pilot
+mode=prefix   # baseline / greso / prefix / pilot
 R=$(cat "$B/$mode.latest")
 cat "$R/jobid"
 tail -f "$R/job.log"
@@ -130,7 +167,7 @@ cat "$R/status.log"
 
 ## 4. 断点续训
 
-**不带恢复参数会从头训练。** 新版 Baseline 和 Prefix 默认每 5 步保存模型（保留 HF 导出）、优化器、学习率调度器、训练端 RNG、数据加载进度和异步 TransferQueue。保留最近两个 actor 存档，旧运行目录不会自动清理。优化器分片会增加磁盘用量和保存时间，先确认共享盘剩余空间。
+**不带恢复参数会从头训练。** 新版 Baseline、GRESO 和 Prefix 默认每 5 步保存模型（保留 HF 导出）、优化器、学习率调度器、训练端 RNG、数据加载进度和异步 TransferQueue。保留最近两个 actor 存档，旧运行目录不会自动清理。优化器分片会增加磁盘用量和保存时间，先确认共享盘剩余空间。
 
 ### 恢复最近一次完成的存档
 
@@ -142,7 +179,7 @@ cat "$OLD/latest_checkpointed_iteration.txt"
 bash run.sh baseline --resume "$OLD"
 ```
 
-也可以指定某一步。Prefix 使用自己的存档，不能与 Baseline 混用。
+也可以指定某一步。三个训练模式各自使用自己的存档，不能混用。
 
 ```bash
 OLD=/shared_nfs/$USER/ps-run/smol30-123457/prefix-1798169999/ckpts
@@ -172,7 +209,7 @@ bash run.sh baseline --resume-legacy "$OLD"
 在作业节点上使用新目录，需要访问 Hugging Face 及公开 bucket。已有完整共享数据时跳过。两个作业可以复用同一份完成的数据，避免同时写入。已准备的本地输入按 `inputs/<BUCKET_PREFIX>/input/` 存放。
 
 ```bash
-cd "$HOME/uni-agent-smol30/examples/prefix_sampling/smol30"
+cd "$HOME/uni-agent-smol30-greso/examples/prefix_sampling/smol30"
 export SMOL_ROOT="/shared_nfs/$USER/ps-run/data/smol30-new"
 source ./config.sh
 mkdir -p "$B"

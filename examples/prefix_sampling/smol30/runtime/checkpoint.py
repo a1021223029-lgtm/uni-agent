@@ -19,7 +19,7 @@ def resolve(path: Path, mode: str, legacy: bool = False) -> Path:
     if not match:
         raise ValueError("Expected ckpts/ or a global_step_N directory")
     run = path.parent.parent.name
-    if run.startswith(("baseline-", "prefix-", "pilot-")) and not run.startswith(mode + "-"):
+    if run.startswith(("baseline-", "greso-", "prefix-", "pilot-")) and not run.startswith(mode + "-"):
         raise ValueError(f"Cannot resume {run} as {mode}")
     if any(c in str(path.relative_to(path.anchor)) for c in (":", ",", "\n")):
         raise ValueError("Unsupported Apptainer bind path")
@@ -58,7 +58,7 @@ def resolve(path: Path, mode: str, legacy: bool = False) -> Path:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("path", type=Path)
-    parser.add_argument("mode", choices=("baseline", "prefix"))
+    parser.add_argument("mode", choices=("baseline", "greso", "prefix"))
     parser.add_argument("--legacy", action="store_true")
     args = parser.parse_args()
     try:

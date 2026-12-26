@@ -1,4 +1,4 @@
-**[Qwen3-Coder 30B · SmolDataEnvs Hard · Baseline / Prefix Sampling 训练指南](examples/prefix_sampling/smol30/README.md)**
+**[Qwen3-Coder 30B · SmolDataEnvs Hard · Baseline / GRESO / Prefix Sampling 训练指南](examples/prefix_sampling/smol30/README.md)**
 
 <div align="center">
 

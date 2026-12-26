@@ -12,7 +12,10 @@ def configure_prefix_sampling(config):
     baseline = af.get("fixed_rollout_budget", False)
     if type(enabled) is not bool or type(baseline) is not bool:
         raise ValueError("prefix_sampling and fixed_rollout_budget must be booleans")
-    if not (enabled or baseline):
+    greso = af.get("greso", False)
+    if type(greso) is not bool:
+        raise ValueError("greso must be a boolean")
+    if not (enabled or baseline or greso):
         return
 
     trainer = config.trainer.v1
@@ -37,6 +40,23 @@ def configure_prefix_sampling(config):
     OmegaConf.update(af, "framework_class_fqn", "uni_agent.prefix_framework.PrefixFramework", force_add=True)
     custom.path = "pkg://uni_agent.prefix_buffer"
     custom.name = "BudgetSyncBuffer" if mode == "sync" else "BudgetAsyncBuffer"
+    if greso:
+        if mode != "colocate_async" or enabled or trainer.colocate_async.get("num_warmup_batches", 0):
+            raise ValueError("GRESO requires colocate_async with no warmup and no prefix sampling")
+        if config.data.get("custom_dataloader") or config.data.shuffle or not config.trainer.total_training_steps:
+            raise ValueError("GRESO requires ordered data, explicit total_training_steps and no other custom loader")
+        if config.actor_rollout_ref.rollout.n != 8:
+            raise ValueError("This GRESO recipe uses binary groups of 8")
+        OmegaConf.update(
+            config,
+            "data.custom_dataloader",
+            {
+                "_target_": "uni_agent.greso.GresoLoader",
+                "n": config.actor_rollout_ref.rollout.n,
+            },
+            force_add=True,
+        )
+        custom.name = "GresoAsyncBuffer"
     trainer.sampler.max_off_policy_strategy = "wait"
     trainer.sampler.sync_refill_failed_groups = False
     config.algorithm.filter_groups.enable = False

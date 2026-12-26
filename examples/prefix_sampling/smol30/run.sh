@@ -4,10 +4,10 @@ set -euo pipefail
 select_mode() {
     MODE=${1:-}
     case "$MODE" in
-        baseline) PREFIX=False; VALIDATE=False; rollout_only=0; data=full ;;
+        baseline|greso) PREFIX=False; VALIDATE=False; rollout_only=0; data=full ;;
         prefix)   PREFIX=True;  VALIDATE=False; rollout_only=0; data=full ;;
         pilot)    PREFIX=True;  VALIDATE=True;  rollout_only=1; data=train ;;
-        *) echo "Usage: bash run.sh {baseline|prefix|pilot} [--resume PATH | --resume-legacy PATH] [Hydra overrides...]" >&2; exit 2 ;;
+        *) echo "Usage: bash run.sh {baseline|greso|prefix|pilot} [--resume PATH | --resume-legacy PATH] [Hydra overrides...]" >&2; exit 2 ;;
     esac
 }
 
@@ -22,7 +22,11 @@ source "$here30/runtime/node.sh"
 resume_source=
 resume_kind=none
 if [[ ${1:-} == --resume || ${1:-} == --resume-legacy ]]; then
-    [[ $MODE != pilot && -n ${2:-} ]] || { echo "Resume requires baseline/prefix and a checkpoint path" >&2; exit 2; }
+    [[ $MODE != pilot && -n ${2:-} ]] || { echo "Resume requires baseline/greso/prefix and a checkpoint path" >&2; exit 2; }
+    if [[ $MODE == greso && $1 == --resume-legacy ]]; then
+        echo "GRESO needs its own data.pt with selector state" >&2
+        exit 2
+    fi
     resume_kind=full
     options=()
     if [[ $1 == --resume-legacy ]]; then
